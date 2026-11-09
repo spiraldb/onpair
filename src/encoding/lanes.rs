@@ -57,11 +57,14 @@ const RANK_AVX2: u8 = 3;
 #[cfg(target_arch = "x86_64")]
 const VECTOR: u8 = 4;
 
-/// Whether `mode` uses an eight-wide rank search, and so probes the first rows
-/// to choose between the branch-free and the branching row completion.
-#[cfg(target_arch = "x86_64")]
+/// Whether `mode` probes the first rows to choose between the branch-free and
+/// the branching row completion.
 const fn probes_rows(mode: u8) -> bool {
-    mode == RANK || mode == RANK_AVX2
+    #[cfg(target_arch = "x86_64")]
+    if mode == RANK || mode == RANK_AVX2 {
+        return true;
+    }
+    mode == SCALAR
 }
 
 /// Reusable per-lane buffers.
@@ -242,35 +245,16 @@ fn parse_arrow_batched_with<I: Offset, O: Offset, const MODE: u8>(
 ) {
     let n = offsets.len() - 1;
     let mut start = 0;
-    #[cfg(target_arch = "x86_64")]
     let mut parse: BatchParser<I, O> = parse_batch::<I, O, MODE, false>;
-    #[cfg(target_arch = "x86_64")]
     let mut probe = probes_rows(MODE);
     while start < n {
         // At least one row per batch, then whole rows up to `batch_bytes`.
         let limit = offsets[start].to_usize() + batch_bytes;
         let fit = offsets[start + 1..=n].partition_point(|o| o.to_usize() <= limit);
         let end = start + fit.max(1);
-        #[cfg(target_arch = "x86_64")]
         let end = if probe { end.min(start + 64) } else { end };
-        #[cfg(target_arch = "x86_64")]
-        {
-            let before = codes.len();
-            parse(
-                matcher,
-                bytes,
-                &offsets[start..=end],
-                buffers,
-                codes,
-                row_offsets,
-            );
-            if probe {
-                parse = rank_batch_parser::<I, O, MODE>(codes.len() - before, end - start);
-                probe = false;
-            }
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        parse_batch::<I, O, MODE, false>(
+        let before = codes.len();
+        parse(
             matcher,
             bytes,
             &offsets[start..=end],
@@ -278,6 +262,10 @@ fn parse_arrow_batched_with<I: Offset, O: Offset, const MODE: u8>(
             codes,
             row_offsets,
         );
+        if probe {
+            parse = batch_parser::<I, O, MODE>(codes.len() - before, end - start);
+            probe = false;
+        }
         start = end;
     }
 }
@@ -355,12 +343,10 @@ fn parse_rows_batched<R: Rows + ?Sized, O: Offset>(
     );
 }
 
-#[cfg(target_arch = "x86_64")]
 type BatchParser<I, O> =
     fn(&DictionaryMatcher, &[u8], &[I], &mut LaneBuffers, &mut Vec<Token>, &mut Vec<O>);
 
-#[cfg(target_arch = "x86_64")]
-fn rank_batch_parser<I: OffsetLike, O: Offset, const MODE: u8>(
+fn batch_parser<I: OffsetLike, O: Offset, const MODE: u8>(
     codes: usize,
     rows: usize,
 ) -> BatchParser<I, O> {
@@ -388,9 +374,7 @@ fn parse_rows_batched_with<R: Rows + ?Sized, O: Offset, const MODE: u8>(
     let mut i = 0;
     #[cfg(target_arch = "x86_64")]
     let kernel = (MODE == VECTOR).then(vector::Kernel::detect).flatten();
-    #[cfg(target_arch = "x86_64")]
     let mut parse: BatchParser<usize, O> = parse_batch::<usize, O, MODE, false>;
-    #[cfg(target_arch = "x86_64")]
     let mut probe = probes_rows(MODE);
     while i < n {
         bytes.clear();
@@ -399,10 +383,7 @@ fn parse_rows_batched_with<R: Rows + ?Sized, O: Offset, const MODE: u8>(
 
         // Parse up to 64 rows with the branch-free loop to measure how often
         // rows end. The probe contributes directly to the output.
-        #[cfg(target_arch = "x86_64")]
         let limit = if probe { n.min(i + 64) } else { n };
-        #[cfg(not(target_arch = "x86_64"))]
-        let limit = n;
         // At least one row per batch, then rows until `batch_bytes` is reached.
         while i < limit && (offsets.len() == 1 || bytes.len() < batch_bytes) {
             bytes.extend_from_slice(rows.row(i));
@@ -428,25 +409,12 @@ fn parse_rows_batched_with<R: Rows + ?Sized, O: Offset, const MODE: u8>(
             }
             continue;
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            let before = codes.len();
-            parse(matcher, &bytes, &offsets, buffers, codes, row_offsets);
-            if probe {
-                parse =
-                    rank_batch_parser::<usize, O, MODE>(codes.len() - before, offsets.len() - 1);
-                probe = false;
-            }
+        let before = codes.len();
+        parse(matcher, &bytes, &offsets, buffers, codes, row_offsets);
+        if probe {
+            parse = batch_parser::<usize, O, MODE>(codes.len() - before, offsets.len() - 1);
+            probe = false;
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        parse_batch::<usize, O, MODE, false>(
-            matcher,
-            &bytes,
-            &offsets,
-            buffers,
-            codes,
-            row_offsets,
-        );
     }
 
     buffers.bytes = bytes;
