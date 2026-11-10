@@ -37,22 +37,28 @@ const BATCH_BYTES: usize = 256 << 10;
 
 /// Four lanes suit the tree's completion branches; six overlap the flat rank
 /// search best on the measured prose and URL tuning inputs.
+#[cfg(target_arch = "x86_64")]
 const TREE_LANES: usize = 4;
 const RANK_LANES: usize = 6;
+const MAX_LANES: usize = if RANK_LANES > LANES {
+    RANK_LANES
+} else {
+    LANES
+};
 const SCALAR: u8 = 0;
 #[cfg(target_arch = "x86_64")]
 const TREE: u8 = 1;
 #[cfg(target_arch = "x86_64")]
 const RANK: u8 = 2;
 #[cfg(target_arch = "x86_64")]
-const RANK_ROWS: u8 = 3;
-const MAX_LANES: usize = if TREE_LANES > RANK_LANES && TREE_LANES > LANES {
-    TREE_LANES
-} else if RANK_LANES > LANES {
-    RANK_LANES
-} else {
-    LANES
-};
+const RANK_AVX2: u8 = 3;
+
+/// Whether `mode` uses an eight-wide rank search, and so probes the first rows
+/// to choose between the branch-free and the branching row completion.
+#[cfg(target_arch = "x86_64")]
+const fn probes_rows(mode: u8) -> bool {
+    mode == RANK || mode == RANK_AVX2
+}
 
 /// Reusable per-lane buffers.
 #[derive(Default)]
@@ -140,6 +146,19 @@ fn parse_arrow_batched<I: Offset, O: Offset>(
         );
     }
 
+    #[cfg(target_arch = "x86_64")]
+    if Level::new().as_avx2().is_some() {
+        return parse_arrow_batched_with::<I, O, RANK_AVX2>(
+            matcher,
+            bytes,
+            offsets,
+            batch_bytes,
+            buffers,
+            codes,
+            row_offsets,
+        );
+    }
+
     parse_arrow_batched_with::<I, O, SCALAR>(
         matcher,
         bytes,
@@ -163,9 +182,9 @@ fn parse_arrow_batched_with<I: Offset, O: Offset, const MODE: u8>(
     let n = offsets.len() - 1;
     let mut start = 0;
     #[cfg(target_arch = "x86_64")]
-    let mut parse: BatchParser<I, O> = parse_batch::<I, O, MODE>;
+    let mut parse: BatchParser<I, O> = parse_batch::<I, O, MODE, false>;
     #[cfg(target_arch = "x86_64")]
-    let mut probe = MODE == RANK;
+    let mut probe = probes_rows(MODE);
     while start < n {
         // At least one row per batch, then whole rows up to `batch_bytes`.
         let limit = offsets[start].to_usize() + batch_bytes;
@@ -185,12 +204,12 @@ fn parse_arrow_batched_with<I: Offset, O: Offset, const MODE: u8>(
                 row_offsets,
             );
             if probe {
-                parse = rank_batch_parser::<I, O>(codes.len() - before, end - start);
+                parse = rank_batch_parser::<I, O, MODE>(codes.len() - before, end - start);
                 probe = false;
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
-        parse_batch::<I, O, MODE>(
+        parse_batch::<I, O, MODE, false>(
             matcher,
             bytes,
             &offsets[start..=end],
@@ -241,6 +260,18 @@ fn parse_rows_batched<R: Rows + ?Sized, O: Offset>(
         );
     }
 
+    #[cfg(target_arch = "x86_64")]
+    if Level::new().as_avx2().is_some() {
+        return parse_rows_batched_with::<R, O, RANK_AVX2>(
+            matcher,
+            rows,
+            batch_bytes,
+            buffers,
+            codes,
+            row_offsets,
+        );
+    }
+
     parse_rows_batched_with::<R, O, SCALAR>(
         matcher,
         rows,
@@ -256,13 +287,16 @@ type BatchParser<I, O> =
     fn(&DictionaryMatcher, &[u8], &[I], &mut LaneBuffers, &mut Vec<Token>, &mut Vec<O>);
 
 #[cfg(target_arch = "x86_64")]
-fn rank_batch_parser<I: OffsetLike, O: Offset>(codes: usize, rows: usize) -> BatchParser<I, O> {
+fn rank_batch_parser<I: OffsetLike, O: Offset, const MODE: u8>(
+    codes: usize,
+    rows: usize,
+) -> BatchParser<I, O> {
     // Branches pay off when row completions are infrequent. Use measured codes
     // per row, accounting for the input's actual dictionary token frequencies.
     if codes >= 16 * rows {
-        parse_batch::<I, O, RANK_ROWS>
+        parse_batch::<I, O, MODE, true>
     } else {
-        parse_batch::<I, O, RANK>
+        parse_batch::<I, O, MODE, false>
     }
 }
 
@@ -280,9 +314,9 @@ fn parse_rows_batched_with<R: Rows + ?Sized, O: Offset, const MODE: u8>(
     let n = rows.num_rows();
     let mut i = 0;
     #[cfg(target_arch = "x86_64")]
-    let mut parse: BatchParser<usize, O> = parse_batch::<usize, O, MODE>;
+    let mut parse: BatchParser<usize, O> = parse_batch::<usize, O, MODE, false>;
     #[cfg(target_arch = "x86_64")]
-    let mut probe = MODE == RANK;
+    let mut probe = probes_rows(MODE);
     while i < n {
         bytes.clear();
         offsets.clear();
@@ -308,12 +342,20 @@ fn parse_rows_batched_with<R: Rows + ?Sized, O: Offset, const MODE: u8>(
             let before = codes.len();
             parse(matcher, &bytes, &offsets, buffers, codes, row_offsets);
             if probe {
-                parse = rank_batch_parser::<usize, O>(codes.len() - before, offsets.len() - 1);
+                parse =
+                    rank_batch_parser::<usize, O, MODE>(codes.len() - before, offsets.len() - 1);
                 probe = false;
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
-        parse_batch::<usize, O, MODE>(matcher, &bytes, &offsets, buffers, codes, row_offsets);
+        parse_batch::<usize, O, MODE, false>(
+            matcher,
+            &bytes,
+            &offsets,
+            buffers,
+            codes,
+            row_offsets,
+        );
     }
 
     buffers.bytes = bytes;
@@ -321,7 +363,7 @@ fn parse_rows_batched_with<R: Rows + ?Sized, O: Offset, const MODE: u8>(
 }
 
 /// Encode one batch of contiguous rows with all lanes.
-fn parse_batch<I: OffsetLike, O: Offset, const MODE: u8>(
+fn parse_batch<I: OffsetLike, O: Offset, const MODE: u8, const ROWS: bool>(
     matcher: &DictionaryMatcher,
     bytes: &[u8],
     offsets: &[I],
@@ -330,7 +372,7 @@ fn parse_batch<I: OffsetLike, O: Offset, const MODE: u8>(
     row_offsets: &mut Vec<O>,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if MODE != SCALAR
+    if (MODE == TREE || MODE == RANK)
         && let Some(avx512) = Level::new().as_avx512()
     {
         use fearless_simd::Simd;
@@ -338,7 +380,7 @@ fn parse_batch<I: OffsetLike, O: Offset, const MODE: u8>(
         return avx512.vectorize(
             #[inline(always)]
             || match MODE {
-                TREE => parse_batch_with::<I, O, TREE, TREE_LANES>(
+                TREE => parse_batch_with::<I, O, false, TREE_LANES>(
                     #[inline(always)]
                     |at, win| matcher.find_all_avx512(avx512, bytes, at, win),
                     offsets,
@@ -347,16 +389,7 @@ fn parse_batch<I: OffsetLike, O: Offset, const MODE: u8>(
                     row_offsets,
                 ),
 
-                RANK => parse_batch_with::<I, O, RANK, RANK_LANES>(
-                    #[inline(always)]
-                    |at, win| matcher.find_all_rank(avx512, bytes, at, win),
-                    offsets,
-                    buffers,
-                    codes,
-                    row_offsets,
-                ),
-
-                _ => parse_batch_with::<I, O, RANK_ROWS, RANK_LANES>(
+                _ => parse_batch_with::<I, O, ROWS, RANK_LANES>(
                     #[inline(always)]
                     |at, win| matcher.find_all_rank(avx512, bytes, at, win),
                     offsets,
@@ -368,7 +401,28 @@ fn parse_batch<I: OffsetLike, O: Offset, const MODE: u8>(
         );
     }
 
-    parse_batch_with::<I, O, SCALAR, LANES>(
+    #[cfg(target_arch = "x86_64")]
+    if MODE == RANK_AVX2
+        && let Some(avx2) = Level::new().as_avx2()
+    {
+        use fearless_simd::Simd;
+
+        return avx2.vectorize(
+            #[inline(always)]
+            || {
+                parse_batch_with::<I, O, ROWS, RANK_LANES>(
+                    #[inline(always)]
+                    |at, win| matcher.find_all_rank_avx2(avx2, bytes, at, win),
+                    offsets,
+                    buffers,
+                    codes,
+                    row_offsets,
+                )
+            },
+        );
+    }
+
+    parse_batch_with::<I, O, ROWS, LANES>(
         #[inline(always)]
         |at, win| matcher.find_all(bytes, at, win),
         offsets,
@@ -379,9 +433,9 @@ fn parse_batch<I: OffsetLike, O: Offset, const MODE: u8>(
 }
 
 /// Encode one batch with `K` lanes. `find_all` is
-/// [`DictionaryMatcher::find_all`] or one of its AVX-512 variants.
+/// [`DictionaryMatcher::find_all`] or one of its SIMD variants.
 #[inline(always)]
-fn parse_batch_with<I: OffsetLike, O: Offset, const MODE: u8, const K: usize>(
+fn parse_batch_with<I: OffsetLike, O: Offset, const ROWS: bool, const K: usize>(
     find_all: impl Fn(&[usize; K], &[usize; K]) -> [(Token, usize); K],
     offsets: &[I],
     buffers: &mut LaneBuffers,
@@ -454,8 +508,7 @@ fn parse_batch_with<I: OffsetLike, O: Offset, const MODE: u8, const K: usize>(
             count[j] += active as usize;
             at[j] += select_unpredictable(active, len, 0);
 
-            #[cfg(target_arch = "x86_64")]
-            if MODE == RANK_ROWS {
+            if ROWS {
                 if at[j] == row_end[j] && running {
                     buffers.row_ends[j][row[j] - bounds[j]] = count[j];
                     row[j] += 1;
@@ -700,7 +753,11 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         if Level::new().as_avx512().is_some() {
             check_reused_buffers::<RANK>(&matcher, &rows, &expected, &mut buffers);
-            check_reused_buffers::<RANK_ROWS>(&matcher, &rows, &expected, &mut buffers);
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if Level::new().as_avx2().is_some() {
+            check_reused_buffers::<RANK_AVX2>(&matcher, &rows, &expected, &mut buffers);
         }
     }
 
@@ -723,6 +780,31 @@ mod tests {
             &mut ends,
         );
         assert_eq!((&codes, &ends), (&expected.0, &expected.1));
+        for rows_mode in [false, true] {
+            codes.clear();
+            ends.clear();
+            ends.push(0);
+            if rows_mode {
+                parse_batch::<_, u64, MODE, true>(
+                    matcher,
+                    &raw.data,
+                    &raw.offsets,
+                    buffers,
+                    &mut codes,
+                    &mut ends,
+                );
+            } else {
+                parse_batch::<_, u64, MODE, false>(
+                    matcher,
+                    &raw.data,
+                    &raw.offsets,
+                    buffers,
+                    &mut codes,
+                    &mut ends,
+                );
+            }
+            assert_eq!((&codes, &ends), (&expected.0, &expected.1));
+        }
         codes.clear();
         ends.clear();
         ends.push(0);
