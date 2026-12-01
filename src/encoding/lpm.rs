@@ -12,11 +12,11 @@
 //!     their 8-byte prefix, suffix `u64`, and length.
 //!
 //! A table on the first two bytes records which token lengths start with those
-//! bytes, and a second filter table refines candidate lengths `4..=8` by the
-//! first four bytes and `9..=16` by the first eight bytes. Matching loads up to
-//! 16 bytes once, filters the candidate length mask, and probes only the
-//! remaining lengths from longest to shortest. Single bytes need no probe:
-//! their token id is the byte.
+//! bytes, a 4-byte filter refines candidate lengths `4..=16` in one probe, and
+//! a compact L1-resident 8-byte filter refines surviving `9..=16` candidates.
+//! Matching loads up to 16 bytes once, filters the candidate length mask, and
+//! probes only the remaining lengths from longest to shortest. Single bytes
+//! need no probe: their token id is the byte.
 //!
 //! [`LongestPrefixMatcher`] accepts inserts and drives training. Encoding uses
 //! [`DictionaryMatcher`](crate::encoding::dictionary_matcher::DictionaryMatcher),
@@ -34,15 +34,18 @@ const BUCKET_PREFIX_LEN: usize = 8;
 const PREFIX_SLOTS: usize = 1 << 16;
 
 /// Mask of the token lengths, as bits `len - 1`, that the 4-byte filter covers
-/// (`4..=8`).
-const SHORT_QUAD_LENS: u32 = 0x00F8;
+/// (`4..=16`).
+const QUAD_LENS: u32 = !0x0007;
 
 /// Mask of the token lengths, as bits `len - 1`, that the long map and 8-byte
 /// filter cover (`9..=16`).
 const LONG_LENS: u32 = !0x00FF;
 
-/// Bits of the 4-byte / 8-byte filter index.
-const FILTER_BITS: u32 = 16;
+/// Bits of the 4-byte filter index (`128 KiB`).
+const QUAD_BITS: u32 = 16;
+
+/// Bits of the 8-byte long-token filter index (`32 KiB`, fits in L1D).
+const OCTO_BITS: u32 = 15;
 
 /// Odd multiplier for the multiplicative hashes.
 const HASH_MUL: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -50,13 +53,13 @@ const HASH_MUL: u64 = 0x9e37_79b9_7f4a_7c15;
 /// Filter slot of the first four bytes of a window.
 #[inline(always)]
 fn quad_slot(lo64: u64) -> usize {
-    ((lo64 as u32 as u64).wrapping_mul(HASH_MUL) >> (64 - FILTER_BITS)) as usize
+    ((lo64 as u32 as u64).wrapping_mul(HASH_MUL) >> (64 - QUAD_BITS)) as usize
 }
 
 /// Filter slot of the first eight bytes of a window.
 #[inline(always)]
 fn octo_slot(lo64: u64) -> usize {
-    (lo64.wrapping_mul(HASH_MUL) >> (64 - FILTER_BITS)) as usize
+    (lo64.wrapping_mul(HASH_MUL) >> (64 - OCTO_BITS)) as usize
 }
 
 /// Hash of a long token's `(lo, hi, len)` triple.
@@ -239,10 +242,13 @@ pub(crate) struct LongestPrefixMatcher {
     /// Per 2-byte prefix, as a little-endian `u16`: bit `len - 1` is set when a
     /// token of length `len >= 2` starts with that prefix.
     prefix_lens: Box<[u16]>,
-    /// Candidate-length filter shared across disjoint bit ranges:
-    ///   * bits `3..=7` (`len` `4..=8`) indexed by [`quad_slot`] of the first 4 bytes;
-    ///   * bits `8..=15` (`len` `9..=16`) indexed by [`octo_slot`] of the first 8 bytes.
-    filter_lens: Box<[u16]>,
+    /// Candidate lengths `4..=16` (bits `3..=15`) indexed by [`quad_slot`] of
+    /// the first 4 bytes, so one probe filters both short and long lengths.
+    quad_lens: Box<[u16]>,
+    /// Candidate lengths `9..=16` (bits `0..=7`) indexed by [`octo_slot`] of
+    /// the first 8 bytes, consulted only when [`quad_lens`](Self::quad_lens)
+    /// leaves a long candidate.
+    octo_lens: Box<[u8]>,
     /// Next id to assign. `u32` so the full 16-bit token space (65 536 entries)
     /// is representable without overflow.
     next_id: u32,
@@ -255,7 +261,8 @@ impl LongestPrefixMatcher {
             short_map: ShortTable::new(),
             long_map: HashTable::new(),
             prefix_lens: vec![0u16; PREFIX_SLOTS].into_boxed_slice(),
-            filter_lens: vec![0u16; 1 << FILTER_BITS].into_boxed_slice(),
+            quad_lens: vec![0u16; 1 << QUAD_BITS].into_boxed_slice(),
+            octo_lens: vec![0u8; 1 << OCTO_BITS].into_boxed_slice(),
             next_id: 256,
         }
     }
@@ -290,19 +297,19 @@ impl LongestPrefixMatcher {
         let len = data.len();
         let prefix = u16::from_le_bytes([data[0], data[1]]);
         self.prefix_lens[prefix as usize] |= 1 << (len - 1);
+        if len >= 4 {
+            let quad = u32::from_le_bytes(data[..4].try_into().unwrap());
+            self.quad_lens[quad_slot(u64::from(quad))] |= 1 << (len - 1);
+        }
 
         if len <= BUCKET_PREFIX_LEN {
-            if len >= 4 {
-                let quad = u32::from_le_bytes(data[..4].try_into().unwrap());
-                self.filter_lens[quad_slot(u64::from(quad))] |= 1 << (len - 1);
-            }
             let key = load_le_u64(data, len);
             self.short_map.insert(key, len, id);
             return;
         }
 
         let lo = load_le_u64(data, BUCKET_PREFIX_LEN);
-        self.filter_lens[octo_slot(lo)] |= 1 << (len - 1);
+        self.octo_lens[octo_slot(lo)] |= 1 << (len - 1 - BUCKET_PREFIX_LEN);
         let hi = load_le_u64(&data[BUCKET_PREFIX_LEN..], len - BUCKET_PREFIX_LEN);
         let len_u8 = len as u8;
         self.long_map.insert_unique(
@@ -331,9 +338,13 @@ impl LongestPrefixMatcher {
             return single;
         }
 
+        if lens & QUAD_LENS != 0 {
+            lens &= u32::from(self.quad_lens[quad_slot(lo64)]) | !QUAD_LENS;
+        }
+
         if lens & LONG_LENS != 0 {
-            lens &= u32::from(self.filter_lens[octo_slot(lo64)]) | !LONG_LENS;
-            let mut long = lens & LONG_LENS;
+            let octo = u32::from(self.octo_lens[octo_slot(lo64)]) << BUCKET_PREFIX_LEN;
+            let mut long = lens & octo;
             while long != 0 {
                 let len = (u32::BITS - long.leading_zeros()) as usize;
                 long &= !(1 << (len - 1));
@@ -351,9 +362,6 @@ impl LongestPrefixMatcher {
             lens &= !LONG_LENS;
         }
 
-        if lens & SHORT_QUAD_LENS != 0 {
-            lens &= u32::from(self.filter_lens[quad_slot(lo64)]) | !SHORT_QUAD_LENS;
-        }
         while lens != 0 {
             let len = (u32::BITS - lens.leading_zeros()) as usize;
             lens &= !(1 << (len - 1));

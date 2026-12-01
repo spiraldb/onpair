@@ -344,10 +344,11 @@ fn discover_tokens<'a>(
     }
 
     // Pair frequency map. Key packs two Token values into a u32. Text gives
-    // about one live pair per 20 scanned bytes. A table sized for that stays
-    // small enough for the cache: a larger one is slower, mostly on Graviton.
+    // about one live pair per 20 scanned bytes, bounded by `dict_capacity * 6`
+    // so small dictionary budgets stay inside L2 instead of allocating a
+    // megabyte-scale table.
     let scanned = scan_budget(cfg.threshold, total_bytes).unwrap_or(total_bytes);
-    let pair_capacity = (scanned / 20).clamp(1024, 1 << 20);
+    let pair_capacity = (scanned / 20).min(dict_capacity * 6).clamp(1024, 1 << 20);
     let mut freq = PairFrequencies::with_capacity(pair_capacity);
 
     let mut full_dictionary = false;
