@@ -54,6 +54,8 @@ const TREE: u8 = 1;
 const RANK: u8 = 2;
 #[cfg(target_arch = "x86_64")]
 const RANK_AVX2: u8 = 3;
+#[cfg(target_arch = "x86_64")]
+const VECTOR: u8 = 4;
 
 /// Whether `mode` uses an eight-wide rank search, and so probes the first rows
 /// to choose between the branch-free and the branching row completion.
@@ -308,39 +310,15 @@ fn parse_rows_batched<R: Rows + ?Sized, O: Offset>(
     row_offsets: &mut Vec<O>,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if let Some(kernel) = vector::Kernel::detect() {
-        let mut bytes = std::mem::take(&mut buffers.bytes);
-        let mut offsets = std::mem::take(&mut buffers.offsets);
-        let n = rows.num_rows();
-        let mut i = 0;
-        while i < n {
-            bytes.clear();
-            offsets.clear();
-            offsets.push(0);
-            while i < n && (offsets.len() == 1 || bytes.len() < batch_bytes) {
-                bytes.extend_from_slice(rows.row(i));
-                offsets.push(bytes.len());
-                i += 1;
-            }
-
-            // The vector lanes read 16 bytes at each position.
-            bytes.resize(bytes.len() + MAX_TOKEN_SIZE, 0);
-            // SAFETY: padding follows the rows.
-            unsafe {
-                vector::parse_batch(
-                    kernel,
-                    matcher,
-                    &bytes,
-                    &offsets,
-                    &mut buffers.vector,
-                    codes,
-                    row_offsets,
-                );
-            }
-        }
-        buffers.bytes = bytes;
-        buffers.offsets = offsets;
-        return;
+    if vector::Kernel::detect().is_some() {
+        return parse_rows_batched_with::<R, O, VECTOR>(
+            matcher,
+            rows,
+            batch_bytes,
+            buffers,
+            codes,
+            row_offsets,
+        );
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -409,6 +387,8 @@ fn parse_rows_batched_with<R: Rows + ?Sized, O: Offset, const MODE: u8>(
     let n = rows.num_rows();
     let mut i = 0;
     #[cfg(target_arch = "x86_64")]
+    let kernel = (MODE == VECTOR).then(vector::Kernel::detect).flatten();
+    #[cfg(target_arch = "x86_64")]
     let mut parse: BatchParser<usize, O> = parse_batch::<usize, O, MODE, false>;
     #[cfg(target_arch = "x86_64")]
     let mut probe = probes_rows(MODE);
@@ -432,6 +412,22 @@ fn parse_rows_batched_with<R: Rows + ?Sized, O: Offset, const MODE: u8>(
 
         // Padding keeps every window load on the fast path.
         bytes.resize(bytes.len() + MAX_TOKEN_SIZE, 0);
+        #[cfg(target_arch = "x86_64")]
+        if let Some(kernel) = kernel {
+            // SAFETY: padding follows the rows.
+            unsafe {
+                vector::parse_batch(
+                    kernel,
+                    matcher,
+                    &bytes,
+                    &offsets,
+                    &mut buffers.vector,
+                    codes,
+                    row_offsets,
+                );
+            }
+            continue;
+        }
         #[cfg(target_arch = "x86_64")]
         {
             let before = codes.len();
