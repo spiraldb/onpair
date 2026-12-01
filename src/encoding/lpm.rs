@@ -6,31 +6,178 @@
 //! of this input?".
 //!
 //! Two-tier storage:
-//!   * **short map** — tokens of length `1..=8` keyed by their bytes packed into
-//!     a `u64` plus the length.
-//!   * **long map** — tokens of length `9..=16` bucketed by their 8-byte prefix.
-//!     Each bucket holds the `(suffix, length, token)` triples sharing that
-//!     prefix and is searched for the longest matching suffix. A bucket starts
-//!     as a vector and switches to length-grouped binary search once it grows.
+//!   * **short map** — tokens of length `2..=8` in an open-addressing table
+//!     keyed by their bytes packed into a `u64` plus the length.
+//!   * **long map** — tokens of length `9..=16` in a flat hash table keyed by
+//!     their 8-byte prefix, suffix `u64`, and length.
 //!
-//! Matching loads up to 16 bytes once, probes the long-token bucket, then checks
-//! short tokens from longest to shortest.
+//! A table on the first two bytes records which token lengths start with those
+//! bytes, a 4-byte filter refines candidate lengths `4..=16` in one probe, and
+//! a compact L1-resident 8-byte filter refines surviving `9..=16` candidates.
+//! Matching loads up to 16 bytes once, filters the candidate length mask, and
+//! probes only the remaining lengths from longest to shortest. Single bytes
+//! need no probe: their token id is the byte.
 //!
 //! [`LongestPrefixMatcher`] accepts inserts and drives training. Encoding uses
 //! [`DictionaryMatcher`](crate::encoding::dictionary_matcher::DictionaryMatcher),
 //! a frozen form built from the final, sorted dictionary.
 
-use hashbrown::HashMap;
+use hashbrown::HashTable;
 
 use crate::core::types::{MAX_TOKEN_SIZE, Token};
 
-/// Tokens of this length or shorter live in the short map; longer tokens are
-/// bucketed by their first `BUCKET_PREFIX_LEN` bytes.
+/// Tokens of this length or shorter live in the short map; longer tokens live
+/// in the long map.
 const BUCKET_PREFIX_LEN: usize = 8;
 
-const MAX_SUFFIX_LEN: usize = MAX_TOKEN_SIZE - BUCKET_PREFIX_LEN;
-const PROMOTE_THRESHOLD: usize = 48;
+/// Number of distinct 2-byte prefixes.
+const PREFIX_SLOTS: usize = 1 << 16;
 
+/// Mask of the token lengths, as bits `len - 1`, that the 4-byte filter covers
+/// (`4..=16`).
+const QUAD_LENS: u32 = !0x0007;
+
+/// Mask of the token lengths, as bits `len - 1`, that the long map and 8-byte
+/// filter cover (`9..=16`).
+const LONG_LENS: u32 = !0x00FF;
+
+/// Bits of the 4-byte filter index (`128 KiB`).
+const QUAD_BITS: u32 = 16;
+
+/// Bits of the 8-byte long-token filter index (`32 KiB`, fits in L1D).
+const OCTO_BITS: u32 = 15;
+
+/// Odd multiplier for the multiplicative hashes.
+const HASH_MUL: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Filter slot of the first four bytes of a window.
+#[inline(always)]
+fn quad_slot(lo64: u64) -> usize {
+    ((lo64 as u32 as u64).wrapping_mul(HASH_MUL) >> (64 - QUAD_BITS)) as usize
+}
+
+/// Filter slot of the first eight bytes of a window.
+#[inline(always)]
+fn octo_slot(lo64: u64) -> usize {
+    (lo64.wrapping_mul(HASH_MUL) >> (64 - OCTO_BITS)) as usize
+}
+
+/// Hash of a long token's `(lo, hi, len)` triple.
+#[inline(always)]
+fn hash_long(lo: u64, hi: u64, len: u8) -> u64 {
+    let h = (lo.wrapping_mul(HASH_MUL) ^ hi ^ (u64::from(len) << 56)).wrapping_mul(HASH_MUL);
+    h ^ (h >> 32)
+}
+
+/// One slot of [`ShortTable`]. A length of zero marks an empty slot.
+#[derive(Copy, Clone, Debug, Default)]
+#[repr(align(16))]
+struct ShortSlot {
+    /// Little-endian bytes of the token, zero-padded to eight bytes.
+    key: u64,
+    /// Token byte length (`2..=8`), or `0` when empty.
+    len: u8,
+    /// Assigned token id.
+    token: Token,
+}
+
+/// Open-addressing table of the tokens of `2..=BUCKET_PREFIX_LEN` bytes, keyed by
+/// their bytes as a little-endian `u64` and their length. Linear probing, at most
+/// half full. Tokens are never removed.
+#[derive(Clone, Debug)]
+struct ShortTable {
+    /// Backing power-of-two slot array.
+    slots: Vec<ShortSlot>,
+    /// Right shift mapping a 64-bit hash into `0..slots.len()`.
+    shift: u32,
+    /// Number of occupied slots.
+    len: usize,
+}
+
+impl ShortTable {
+    /// Create a small initial table.
+    fn new() -> Self {
+        Self::with_slots(64)
+    }
+
+    /// Create an empty table with `slots` power-of-two capacity.
+    fn with_slots(slots: usize) -> Self {
+        debug_assert!(slots.is_power_of_two());
+        Self {
+            slots: vec![ShortSlot::default(); slots],
+            shift: 64 - slots.trailing_zeros(),
+            len: 0,
+        }
+    }
+
+    /// Initial probe index for `(key, len)`.
+    #[inline(always)]
+    fn home(&self, key: u64, len: usize) -> usize {
+        ((key ^ ((len as u64) << 60)).wrapping_mul(HASH_MUL) >> self.shift) as usize
+    }
+
+    /// Make room for `additional` more tokens without growing.
+    fn reserve(&mut self, additional: usize) {
+        let need = ((self.len + additional) * 2).next_power_of_two();
+        if need > self.slots.len() {
+            self.grow(need);
+        }
+    }
+
+    /// Rehash all occupied entries into a table of `slots` capacity.
+    fn grow(&mut self, slots: usize) {
+        let old = std::mem::replace(self, Self::with_slots(slots));
+        for slot in old.slots.into_iter().filter(|s| s.len != 0) {
+            self.insert(slot.key, slot.len as usize, slot.token);
+        }
+    }
+
+    /// Insert or update `(key, len)` with `token`.
+    fn insert(&mut self, key: u64, len: usize, token: Token) {
+        if (self.len + 1) * 2 > self.slots.len() {
+            self.grow(self.slots.len() * 2);
+        }
+
+        let mask = self.slots.len() - 1;
+        let mut i = self.home(key, len);
+        loop {
+            let slot = &mut self.slots[i];
+            if slot.len == 0 {
+                *slot = ShortSlot {
+                    key,
+                    len: len as u8,
+                    token,
+                };
+                self.len += 1;
+                return;
+            }
+            if slot.key == key && slot.len as usize == len {
+                slot.token = token;
+                return;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    /// Look up the token id of `(key, len)`.
+    #[inline(always)]
+    fn get(&self, key: u64, len: usize) -> Option<Token> {
+        let mask = self.slots.len() - 1;
+        let mut i = self.home(key, len);
+        loop {
+            let slot = &self.slots[i];
+            if slot.key == key && slot.len as usize == len {
+                return Some(slot.token);
+            }
+            if slot.len == 0 {
+                return None;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+}
+
+/// Load up to 16 bytes of `data` into two little-endian `u64` words.
 #[inline]
 fn load_window(data: &[u8]) -> (u64, u64) {
     let n = data.len();
@@ -74,133 +221,48 @@ fn load_le_u64(data: &[u8], len: usize) -> u64 {
     u64::from_le_bytes(buf)
 }
 
-/// Mask of the low `len * 8` bits in a `u64`.
+/// Mask of the low `len * 8` bits in a `u64`, for `1 <= len <= 8`. A shift
+/// instead of a branch: the length is not predictable.
 #[inline]
 fn mask_u64(len: usize) -> u64 {
-    if len >= 8 {
-        u64::MAX
-    } else {
-        (1u64 << (len * 8)) - 1
-    }
-}
-
-/// One long-token entry within a bucket: the suffix bytes after the shared
-/// 8-byte prefix (`slen` of them, packed little-endian and masked to that
-/// length) and the token id.
-#[derive(Copy, Clone, Debug)]
-struct LongEntry {
-    suffix: u64,
-    slen: u8,
-    token: Token,
-}
-
-/// Long tokens with the same 8-byte prefix.
-#[derive(Debug, Clone)]
-enum Bucket {
-    Linear(Vec<LongEntry>),
-    Grouped(Box<GroupedBucket>),
-}
-
-#[inline]
-fn search_linear(entries: &[LongEntry], val: u64, max_slen: usize) -> Option<(Token, usize)> {
-    for e in entries {
-        let elen = e.slen as usize;
-        // Matching low bytes = trailing-zero bytes of the XOR.
-        if elen <= max_slen && ((val ^ e.suffix).trailing_zeros() >> 3) as usize >= elen {
-            return Some((e.token, elen));
-        }
-    }
-    None
-}
-
-/// Entries grouped by suffix length and sorted by suffix within each group.
-#[derive(Debug, Clone)]
-struct GroupedBucket {
-    entries: Vec<LongEntry>,
-    ends: [u32; MAX_SUFFIX_LEN + 2],
-    present: u16,
-}
-
-impl GroupedBucket {
-    fn build(entries: &[LongEntry]) -> Self {
-        let mut sorted = entries.to_vec();
-        sorted.sort_unstable_by(|a, b| b.slen.cmp(&a.slen).then(a.suffix.cmp(&b.suffix)));
-
-        let mut ends = [0u32; MAX_SUFFIX_LEN + 2];
-        let mut present = 0u16;
-        let mut counts = [0u32; MAX_SUFFIX_LEN + 1];
-        for e in &sorted {
-            counts[e.slen as usize] += 1;
-            present |= 1u16 << e.slen;
-        }
-        let mut acc = 0u32;
-        for slen in (1..=MAX_SUFFIX_LEN).rev() {
-            acc += counts[slen];
-            ends[slen] = acc;
-        }
-        Self {
-            entries: sorted,
-            ends,
-            present,
-        }
-    }
-
-    fn insert(&mut self, entry: LongEntry) {
-        let slen = entry.slen as usize;
-        let start = self.ends[slen + 1] as usize;
-        let end = self.ends[slen] as usize;
-        let pos = start + self.entries[start..end].partition_point(|e| e.suffix < entry.suffix);
-        self.entries.insert(pos, entry);
-        for e in &mut self.ends[1..=slen] {
-            *e += 1;
-        }
-        self.present |= 1u16 << slen;
-    }
-
-    #[inline]
-    fn find(&self, val: u64, max_slen: usize) -> Option<(Token, usize)> {
-        let mut lens = self.present & ((1u16 << (max_slen + 1)) - 1);
-        while lens != 0 {
-            let slen = (u16::BITS - 1 - lens.leading_zeros()) as usize;
-            lens &= !(1u16 << slen);
-
-            let group = &self.entries[self.ends[slen + 1] as usize..self.ends[slen] as usize];
-            let target = val & mask_u64(slen);
-            if let Ok(i) = group.binary_search_by_key(&target, |e| e.suffix) {
-                return Some((group[i].token, slen));
-            }
-        }
-        None
-    }
+    debug_assert!((1..=8).contains(&len));
+    u64::MAX >> (64 - 8 * len)
 }
 
 /// Maps byte sequences (`1..=MAX_TOKEN_SIZE` bytes) to [`Token`] ids. Always
 /// holds the 256 single-byte tokens after construction, so
 /// [`find_longest_match`](Self::find_longest_match) is total.
-#[derive(Default, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct LongestPrefixMatcher {
-    /// Length `1..=8` tokens keyed by (low-`len`-byte u64, length).
-    short_map: HashMap<(u64, u8), Token>,
-    /// Length `9..=16` tokens bucketed by their 8-byte prefix.
-    long_map: HashMap<u64, Bucket>,
-    /// Longest short-map token length present (`1..=8`).
-    max_short_len: u8,
+    /// Length `2..=8` tokens keyed by `(low-len-byte u64, length)`. The id of a
+    /// single-byte token is its byte, so the table does not hold them.
+    short_map: ShortTable,
+    /// Length `9..=16` tokens keyed by `(8-byte prefix, suffix u64, length)`.
+    long_map: HashTable<(u64, u64, u8, Token)>,
+    /// Per 2-byte prefix, as a little-endian `u16`: bit `len - 1` is set when a
+    /// token of length `len >= 2` starts with that prefix.
+    prefix_lens: Box<[u16]>,
+    /// Candidate lengths `4..=16` (bits `3..=15`) indexed by [`quad_slot`] of
+    /// the first 4 bytes, so one probe filters both short and long lengths.
+    quad_lens: Box<[u16]>,
+    /// Candidate lengths `9..=16` (bits `0..=7`) indexed by [`octo_slot`] of
+    /// the first 8 bytes, consulted only when [`quad_lens`](Self::quad_lens)
+    /// leaves a long candidate.
+    octo_lens: Box<[u8]>,
     /// Next id to assign. `u32` so the full 16-bit token space (65 536 entries)
     /// is representable without overflow.
     next_id: u32,
 }
 
 impl LongestPrefixMatcher {
-    /// Pre-inserts the 256 single-byte tokens with ids `0..=255`.
+    /// Holds the 256 single-byte tokens with ids `0..=255`.
     pub(crate) fn new() -> Self {
-        let mut short_map = HashMap::with_capacity(256);
-        for i in 0u16..=255 {
-            short_map.insert((i as u64, 1u8), i);
-        }
         Self {
-            short_map,
-            long_map: HashMap::new(),
-            max_short_len: 1,
+            short_map: ShortTable::new(),
+            long_map: HashTable::new(),
+            prefix_lens: vec![0u16; PREFIX_SLOTS].into_boxed_slice(),
+            quad_lens: vec![0u16; 1 << QUAD_BITS].into_boxed_slice(),
+            octo_lens: vec![0u8; 1 << OCTO_BITS].into_boxed_slice(),
             next_id: 256,
         }
     }
@@ -208,15 +270,18 @@ impl LongestPrefixMatcher {
     /// Reserve training-time maps for the configured dictionary budget.
     pub(crate) fn reserve(&mut self, token_capacity: usize) {
         self.short_map
-            .reserve(token_capacity.saturating_sub(self.short_map.len()));
+            .reserve(token_capacity.saturating_sub(256 + self.short_map.len));
         let long_capacity = (token_capacity / 4).max(16);
-        self.long_map
-            .reserve(long_capacity.saturating_sub(self.long_map.len()));
+        self.long_map.reserve(
+            long_capacity.saturating_sub(self.long_map.len()),
+            |&(lo, hi, len, _)| hash_long(lo, hi, len),
+        );
     }
 
     /// Insert `data` and assign it the next available token id.
     ///
-    /// Precondition: `1 <= data.len() <= MAX_TOKEN_SIZE` and `size() < 65_536`.
+    /// Precondition: `2 <= data.len() <= MAX_TOKEN_SIZE`, `data` is not in the
+    /// matcher yet, and `size() < 65_536`.
     pub(crate) fn insert(&mut self, data: &[u8]) -> Token {
         let id = self.next_id as Token;
         self.next_id += 1;
@@ -224,39 +289,34 @@ impl LongestPrefixMatcher {
         id
     }
 
+    /// Record `data` in the length filters and insert `id` into the appropriate
+    /// short or long table.
     #[inline]
     fn insert_internal(&mut self, data: &[u8], id: Token) {
-        debug_assert!(!data.is_empty() && data.len() <= MAX_TOKEN_SIZE);
+        debug_assert!(data.len() >= 2 && data.len() <= MAX_TOKEN_SIZE);
         let len = data.len();
+        let prefix = u16::from_le_bytes([data[0], data[1]]);
+        self.prefix_lens[prefix as usize] |= 1 << (len - 1);
+        if len >= 4 {
+            let quad = u32::from_le_bytes(data[..4].try_into().unwrap());
+            self.quad_lens[quad_slot(u64::from(quad))] |= 1 << (len - 1);
+        }
+
         if len <= BUCKET_PREFIX_LEN {
             let key = load_le_u64(data, len);
-            self.short_map.insert((key, len as u8), id);
-            self.max_short_len = self.max_short_len.max(len as u8);
+            self.short_map.insert(key, len, id);
             return;
         }
 
-        let prefix = load_le_u64(data, BUCKET_PREFIX_LEN);
-        let slen = len - BUCKET_PREFIX_LEN;
-        let suffix = load_le_u64(&data[BUCKET_PREFIX_LEN..], slen);
-        let entry = LongEntry {
-            suffix,
-            slen: slen as u8,
-            token: id,
-        };
-        let bucket = self
-            .long_map
-            .entry(prefix)
-            .or_insert_with(|| Bucket::Linear(Vec::new()));
-        match bucket {
-            Bucket::Linear(entries) => {
-                let pos = entries.partition_point(|e| e.slen > entry.slen);
-                entries.insert(pos, entry);
-                if entries.len() > PROMOTE_THRESHOLD {
-                    *bucket = Bucket::Grouped(Box::new(GroupedBucket::build(entries)));
-                }
-            }
-            Bucket::Grouped(grouped) => grouped.insert(entry),
-        }
+        let lo = load_le_u64(data, BUCKET_PREFIX_LEN);
+        self.octo_lens[octo_slot(lo)] |= 1 << (len - 1 - BUCKET_PREFIX_LEN);
+        let hi = load_le_u64(&data[BUCKET_PREFIX_LEN..], len - BUCKET_PREFIX_LEN);
+        let len_u8 = len as u8;
+        self.long_map.insert_unique(
+            hash_long(lo, hi, len_u8),
+            (lo, hi, len_u8, id),
+            |&(klo, khi, l, _)| hash_long(klo, khi, l),
+        );
     }
 
     /// Longest token whose bytes are a prefix of `data`, with that prefix's
@@ -268,30 +328,48 @@ impl LongestPrefixMatcher {
     pub(crate) fn find_longest_match(&self, data: &[u8]) -> (Token, usize) {
         let (lo64, hi64) = load_window(data);
         let win = data.len().min(MAX_TOKEN_SIZE);
+        let single = (data[0] as Token, 1);
 
-        if win > BUCKET_PREFIX_LEN
-            && !self.long_map.is_empty()
-            && let Some(bucket) = self.long_map.get(&lo64)
-        {
-            let max_slen = win - BUCKET_PREFIX_LEN;
-            let hit = match bucket {
-                Bucket::Linear(entries) => {
-                    search_linear(entries, hi64 & mask_u64(max_slen), max_slen)
-                }
-                Bucket::Grouped(grouped) => grouped.find(hi64, max_slen),
-            };
-            if let Some((t, slen)) = hit {
-                return (t, BUCKET_PREFIX_LEN + slen);
-            }
+        // Token lengths that start with the first two bytes and fit the window.
+        // A window of one byte keeps no bit, since the table has no bit 0.
+        let prefix = lo64 as u16 as usize;
+        let mut lens = u32::from(self.prefix_lens[prefix]) & ((1u32 << win) - 1);
+        if lens == 0 {
+            return single;
         }
 
-        let short_max = win.min(self.max_short_len as usize);
-        for len in (1..=short_max).rev() {
-            if let Some(&t) = self.short_map.get(&(lo64 & mask_u64(len), len as u8)) {
+        if lens & QUAD_LENS != 0 {
+            lens &= u32::from(self.quad_lens[quad_slot(lo64)]) | !QUAD_LENS;
+        }
+
+        if lens & LONG_LENS != 0 {
+            let octo = u32::from(self.octo_lens[octo_slot(lo64)]) << BUCKET_PREFIX_LEN;
+            let mut long = lens & octo;
+            while long != 0 {
+                let len = (u32::BITS - long.leading_zeros()) as usize;
+                long &= !(1 << (len - 1));
+                let hi = hi64 & mask_u64(len - BUCKET_PREFIX_LEN);
+                let len_u8 = len as u8;
+                if let Some(&(_, _, _, t)) = self
+                    .long_map
+                    .find(hash_long(lo64, hi, len_u8), |&(klo, khi, l, _)| {
+                        klo == lo64 && khi == hi && l == len_u8
+                    })
+                {
+                    return (t, len);
+                }
+            }
+            lens &= !LONG_LENS;
+        }
+
+        while lens != 0 {
+            let len = (u32::BITS - lens.leading_zeros()) as usize;
+            lens &= !(1 << (len - 1));
+            if let Some(t) = self.short_map.get(lo64 & mask_u64(len), len) {
                 return (t, len);
             }
         }
-        unreachable!("LPM precondition: every single-byte token must be present")
+        single
     }
 
     /// Number of tokens currently in the matcher.
@@ -424,7 +502,7 @@ mod tests {
         assert_eq!(lpm.find_longest_match(&data), (id, 10));
     }
 
-    // ── trie promotion (>128 entries in one bucket) ───────────────────────────
+    // ── Many long tokens sharing an 8-byte prefix ────────────────────────────
 
     #[test]
     fn all_tokens_findable_with_shared_long_prefix() {
