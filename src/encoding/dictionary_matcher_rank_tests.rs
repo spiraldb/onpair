@@ -25,8 +25,11 @@ fn check<const K: usize>(
     }
     #[cfg(target_arch = "x86_64")]
     if let Some(avx512) = fearless_simd::Level::new().as_avx512() {
-        assert_eq!(matcher.find_all_avx512(avx512, bytes, at, win), scalar);
         assert_eq!(matcher.find_all_rank(avx512, bytes, at, win), scalar);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(avx2) = fearless_simd::Level::new().as_avx2() {
+        assert_eq!(matcher.find_all_rank_avx2(avx2, bytes, at, win), scalar);
     }
 }
 

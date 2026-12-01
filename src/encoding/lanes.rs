@@ -37,10 +37,8 @@ const LANES: usize = 6;
 /// cache.
 const BATCH_BYTES: usize = 256 << 10;
 
-/// Four lanes suit the tree's completion branches; six overlap the flat rank
-/// search best on the measured prose and URL tuning inputs.
-#[cfg(target_arch = "x86_64")]
-const TREE_LANES: usize = 4;
+/// Six lanes overlap the flat rank search best on the measured prose and URL
+/// tuning inputs.
 const RANK_LANES: usize = 6;
 const MAX_LANES: usize = if RANK_LANES > LANES {
     RANK_LANES
@@ -49,22 +47,23 @@ const MAX_LANES: usize = if RANK_LANES > LANES {
 };
 const SCALAR: u8 = 0;
 #[cfg(target_arch = "x86_64")]
-const TREE: u8 = 1;
+const RANK: u8 = 1;
 #[cfg(target_arch = "x86_64")]
-const RANK: u8 = 2;
+const RANK_AVX2: u8 = 2;
 #[cfg(target_arch = "x86_64")]
-const RANK_AVX2: u8 = 3;
-#[cfg(target_arch = "x86_64")]
-const VECTOR: u8 = 4;
+const VECTOR: u8 = 3;
 
 /// Whether `mode` probes the first rows to choose between the branch-free and
 /// the branching row completion.
 const fn probes_rows(mode: u8) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if mode == RANK || mode == RANK_AVX2 {
-        return true;
+    {
+        mode != VECTOR
     }
-    mode == SCALAR
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        mode == SCALAR
+    }
 }
 
 /// Reusable per-lane buffers.
@@ -186,19 +185,6 @@ fn parse_arrow_batched<I: Offset, O: Offset>(
 
     #[cfg(target_arch = "x86_64")]
     if Level::new().as_avx512().is_some() {
-        let first = offsets[0].to_usize();
-        let last = offsets[offsets.len() - 1].to_usize();
-        if last - first >= BATCH_BYTES && matcher.prefers_tree(&bytes[first..last]) {
-            return parse_arrow_batched_with::<I, O, TREE>(
-                matcher,
-                bytes,
-                offsets,
-                batch_bytes,
-                buffers,
-                codes,
-                row_offsets,
-            );
-        }
         return parse_arrow_batched_with::<I, O, RANK>(
             matcher,
             bytes,
@@ -431,31 +417,22 @@ fn parse_batch<I: OffsetLike, O: Offset, const MODE: u8, const ROWS: bool>(
     row_offsets: &mut Vec<O>,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if (MODE == TREE || MODE == RANK)
+    if MODE == RANK
         && let Some(avx512) = Level::new().as_avx512()
     {
         use fearless_simd::Simd;
 
         return avx512.vectorize(
             #[inline(always)]
-            || match MODE {
-                TREE => parse_batch_with::<I, O, false, TREE_LANES>(
-                    #[inline(always)]
-                    |at, win| matcher.find_all_avx512(avx512, bytes, at, win),
-                    offsets,
-                    buffers,
-                    codes,
-                    row_offsets,
-                ),
-
-                _ => parse_batch_with::<I, O, ROWS, RANK_LANES>(
+            || {
+                parse_batch_with::<I, O, ROWS, RANK_LANES>(
                     #[inline(always)]
                     |at, win| matcher.find_all_rank(avx512, bytes, at, win),
                     offsets,
                     buffers,
                     codes,
                     row_offsets,
-                ),
+                )
             },
         );
     }
