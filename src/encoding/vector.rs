@@ -365,15 +365,21 @@ unsafe fn run<I: OffsetLike>(
 
             // The token: `q` itself when every prefix length fits, else the
             // prefix path entry at the rank of the longest fitting length.
+            let full = _mm512_cmpeq_epu64_mask(fits, lens);
             let rank = _mm512_sub_epi64(_mm512_popcnt_epi64(fits), one);
             let path = _mm512_add_epi64(_mm512_and_si512(chain, low32), rank);
             // SAFETY: the path entry exists, and a spare entry follows the last.
             let proper: __m256i = unsafe {
-                _mm512_mask_i64gather_epi32::<2>(_mm256_setzero_si256(), m, path, flat.prefix_ids)
+                _mm512_mask_i64gather_epi32::<2>(
+                    _mm256_setzero_si256(),
+                    m & !full,
+                    path,
+                    flat.prefix_ids,
+                )
             };
             let proper = _mm512_and_si512(_mm512_cvtepu32_epi64(proper), low16);
             let id = _mm512_srli_epi64::<48>(chain);
-            let code = _mm512_mask_blend_epi64(_mm512_cmpeq_epu64_mask(fits, lens), proper, id);
+            let code = _mm512_mask_blend_epi64(full, proper, id);
 
             // SAFETY: each lane writes 32 bits at its next code slot, inside
             // its region; the upper half is zero and the next code replaces it.
