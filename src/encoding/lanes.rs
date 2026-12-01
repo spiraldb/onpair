@@ -137,6 +137,10 @@ fn parse_arrow_batched<I: Offset, O: Offset>(
         // bytes before the end of `bytes`.
         let n = offsets.len() - 1;
         let safe = offsets[1..].partition_point(|o| o.to_usize() + MAX_TOKEN_SIZE <= bytes.len());
+        let first_byte = offsets[0].to_usize();
+        let total_bytes = offsets[n].to_usize() - first_byte;
+        let base_codes = codes.len();
+        let mut reserved = false;
         let mut start = 0;
         while start < safe {
             let limit = offsets[start].to_usize() + batch_bytes;
@@ -155,6 +159,11 @@ fn parse_arrow_batched<I: Offset, O: Offset>(
                 );
             }
             start = end;
+            if !reserved && start < n {
+                let done_bytes = offsets[start].to_usize() - first_byte;
+                reserve_remaining_codes(codes, base_codes, done_bytes, total_bytes - done_bytes);
+                reserved = true;
+            }
         }
         if safe < n {
             let tail = &offsets[safe..];
@@ -220,6 +229,21 @@ fn parse_arrow_batched<I: Offset, O: Offset>(
     );
 }
 
+/// Size `codes` in one allocation from the code density of the first batch,
+/// avoiding geometric reallocations that copy megabytes through L2 mid-parse.
+fn reserve_remaining_codes(
+    codes: &mut Vec<Token>,
+    base_codes: usize,
+    done_bytes: usize,
+    left_bytes: usize,
+) {
+    if done_bytes > 0 && left_bytes > 0 {
+        let produced = codes.len() - base_codes;
+        let est = (produced as u128 * left_bytes as u128 / done_bytes as u128) as usize;
+        codes.reserve(est + est / 16);
+    }
+}
+
 fn parse_arrow_batched_with<I: Offset, O: Offset, const MODE: u8>(
     matcher: &DictionaryMatcher,
     bytes: &[u8],
@@ -230,6 +254,10 @@ fn parse_arrow_batched_with<I: Offset, O: Offset, const MODE: u8>(
     row_offsets: &mut Vec<O>,
 ) {
     let n = offsets.len() - 1;
+    let first_byte = offsets[0].to_usize();
+    let total_bytes = offsets[n].to_usize() - first_byte;
+    let base_codes = codes.len();
+    let mut reserved = false;
     let mut start = 0;
     let mut parse: BatchParser<I, O> = parse_batch::<I, O, MODE, false>;
     let mut probe = probes_rows(MODE);
@@ -251,6 +279,10 @@ fn parse_arrow_batched_with<I: Offset, O: Offset, const MODE: u8>(
         if probe {
             parse = batch_parser::<I, O, MODE>(codes.len() - before, end - start);
             probe = false;
+        } else if !reserved && end < n {
+            let done_bytes = offsets[end].to_usize() - first_byte;
+            reserve_remaining_codes(codes, base_codes, done_bytes, total_bytes - done_bytes);
+            reserved = true;
         }
         start = end;
     }

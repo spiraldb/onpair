@@ -6,8 +6,8 @@
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
-    _mm256_andnot_si256, _mm256_castsi256_pd, _mm256_cmpeq_epi64, _mm256_cmpgt_epi64,
-    _mm256_movemask_pd, _mm256_or_si256, _mm256_set1_epi64x, _mm256_xor_si256,
+    _MM_HINT_T0, _mm_prefetch, _mm256_andnot_si256, _mm256_castsi256_pd, _mm256_cmpeq_epi64,
+    _mm256_cmpgt_epi64, _mm256_movemask_pd, _mm256_or_si256, _mm256_set1_epi64x, _mm256_xor_si256,
     _mm512_cmpeq_epu64_mask, _mm512_cmple_epu64_mask, _mm512_cmplt_epu64_mask, _mm512_set1_epi64,
 };
 use std::hint::select_unpredictable;
@@ -54,15 +54,16 @@ pub(crate) struct DictionaryMatcher {
     samples_hi: Vec<u64>,
     #[cfg(target_arch = "x86_64")]
     samples_lo: Vec<u64>,
-    /// The same samples as whole keys, so a binary search step reads one
-    /// cache line.
+    /// First key of each block as whole keys, so a scalar binary search step
+    /// reads one cache line without allocating a second sample copy on x86-64.
+    #[cfg(not(target_arch = "x86_64"))]
     samples: Vec<u128>,
     /// Per 2-byte prefix `p`: the block of the last token before the tokens
     /// whose keys start with `p` (block 0 if there is none). The block of the
     /// last token with prefix `p` is then `first_blocks[p + 1]`.
     first_blocks: Box<[u16; PREFIX_SLOTS + 1]>,
-    /// Prefix metadata of each token, in dictionary order, then of each pad.
-    chains: Vec<PrefixChain>,
+    /// Prefix metadata of each token block, aligned to one 64-byte cache line.
+    chains: Vec<ChainBlock>,
     /// Proper prefix paths, shared by tokens with the same parent.
     prefix_ids: Vec<Token>,
     single_byte_only: bool,
@@ -125,6 +126,13 @@ struct PrefixChain {
 
 // The vector parser loads a chain as one little-endian 64-bit word.
 const _: () = assert!(std::mem::size_of::<PrefixChain>() == 8);
+
+/// One block's eight [`PrefixChain`] entries in a single 64-byte cache line.
+#[derive(Copy, Clone, Debug)]
+#[repr(align(64))]
+struct ChainBlock([PrefixChain; BLOCK_KEYS]);
+
+const _: () = assert!(std::mem::size_of::<ChainBlock>() == 64);
 struct PrefixPool {
     bases: Vec<u32>,
     ids: Vec<Token>,
@@ -257,10 +265,18 @@ impl DictionaryMatcher {
                 lo: std::array::from_fn(|i| chunk[i] as u64),
             })
             .collect();
+        let chain_blocks: Vec<ChainBlock> = chains
+            .as_chunks::<BLOCK_KEYS>()
+            .0
+            .iter()
+            .copied()
+            .map(ChainBlock)
+            .collect();
         #[cfg(target_arch = "x86_64")]
         let samples_hi = blocks.iter().map(|block| block.hi[0]).collect();
         #[cfg(target_arch = "x86_64")]
         let samples_lo = blocks.iter().map(|block| block.lo[0]).collect();
+        #[cfg(not(target_arch = "x86_64"))]
         let samples = blocks.iter().map(|block| block.key(0)).collect();
 
         Self {
@@ -269,9 +285,10 @@ impl DictionaryMatcher {
             samples_hi,
             #[cfg(target_arch = "x86_64")]
             samples_lo,
+            #[cfg(not(target_arch = "x86_64"))]
             samples,
             first_blocks: first_blocks.into_boxed_slice().try_into().unwrap(),
-            chains,
+            chains: chain_blocks,
             prefix_ids: {
                 // A spare entry keeps a 32-bit load at the last entry in bounds.
                 let mut ids = prefix_pool.ids;
@@ -404,15 +421,12 @@ impl DictionaryMatcher {
             for j in 0..K {
                 let half = size[j] / 2;
                 let mid = base[j] + half;
-                // AVX2 CPUs often have a 512 KiB L2 cache (Zen 3) or smaller
-                // (Haswell); reusing the column arrays keeps the 128 KiB
-                // whole-key sample array cold there.
+                // Keep one 128 KiB sample representation hot in L2 per target:
+                // x86-64 rank modes reuse `samples_hi`/`samples_lo` below, so
+                // loading from them avoids pulling a second 128 KiB array into L2.
                 #[cfg(target_arch = "x86_64")]
-                let sample = if matches!(search, Search::RankAvx2(_)) {
-                    (u128::from(self.samples_hi[mid]) << 64) | u128::from(self.samples_lo[mid])
-                } else {
-                    self.samples[mid]
-                };
+                let sample =
+                    (u128::from(self.samples_hi[mid]) << 64) | u128::from(self.samples_lo[mid]);
                 #[cfg(not(target_arch = "x86_64"))]
                 let sample = self.samples[mid];
                 base[j] = advance_if_le(sample, key[j], base[j], half);
@@ -451,11 +465,11 @@ impl DictionaryMatcher {
             }
         }
 
-        // The prefix chains of the block share one cache line. Start its load
-        // now, so that it overlaps the search in the block.
+        // The eight prefix chains of the block occupy one 64-byte cache line.
+        // Start its load now, so that it overlaps the search in the block.
         #[cfg(target_arch = "aarch64")]
         for j in 0..K {
-            let line = self.chains[base[j] * BLOCK_KEYS..].as_ptr();
+            let line = self.chains[base[j]].0.as_ptr();
             // SAFETY: a prefetch only hints the cache; the address is in bounds.
             unsafe {
                 std::arch::asm!(
@@ -463,6 +477,16 @@ impl DictionaryMatcher {
                     line = in(reg) line,
                     options(nostack, preserves_flags, readonly),
                 );
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if matches!(search, Search::RankAvx2(_)) && self.chains.len() > 512 {
+            for j in 0..K {
+                let line = self.chains[base[j]].0.as_ptr();
+                // SAFETY: a prefetch only hints the cache; the address is in bounds.
+                unsafe {
+                    _mm_prefetch(line.cast(), _MM_HINT_T0);
+                }
             }
         }
 
@@ -500,18 +524,16 @@ impl DictionaryMatcher {
             }
         }
 
-        let mut q = [0usize; K];
         let mut fits_out = [0u32; K];
         let mut len = [0usize; K];
         for j in 0..K {
-            q[j] = base[j] * BLOCK_KEYS + slot[j];
             let found = self.blocks[base[j]].key(slot[j]);
 
             let common = ((found ^ key[j]).leading_zeros() / 8) as usize;
             let max_len = common.min(win[j]);
 
             // `max_len >= 1` and bit 0 is always set, so `fits` is never zero.
-            let fits = u32::from(self.chains[q[j]].lens) & ((1u32 << max_len) - 1);
+            let fits = u32::from(self.chains[base[j]].0[slot[j]].lens) & ((1u32 << max_len) - 1);
             fits_out[j] = fits;
             len[j] = (u32::BITS - fits.leading_zeros()) as usize;
         }
@@ -523,7 +545,7 @@ impl DictionaryMatcher {
         let mut found = [(0, 0); K];
         for j in 0..K {
             found[j] = (
-                self.chains[q[j]].code(&self.prefix_ids, fits_out[j]),
+                self.chains[base[j]].0[slot[j]].code(&self.prefix_ids, fits_out[j]),
                 len[j],
             );
         }
