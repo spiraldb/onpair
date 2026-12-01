@@ -1,0 +1,41 @@
+name: "Cache TinyStories"
+description: "Restore or download the TinyStories parquet corpus for benchmarks"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Read TinyStories URL
+      id: corpus
+      shell: bash
+      run: |
+        url=$(sed -n 's/^const URL: &str = "\(.*\)";$/\1/p' benches/tinystories.rs)
+        if [ -z "$url" ]; then
+          echo "::error file=benches/tinystories.rs::could not find TinyStories URL"
+          exit 1
+        fi
+        key=$(printf '%s' "$url" | sha256sum | cut -c1-16)
+        path="$HOME/.cache/onpair/tinystories-train-0000.parquet"
+        echo "url=$url" >> "$GITHUB_OUTPUT"
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+        echo "path=$path" >> "$GITHUB_OUTPUT"
+
+    - name: Cache TinyStories parquet
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.corpus.outputs.path }}
+        key: tinystories-${{ steps.corpus.outputs.key }}
+
+    - name: Download TinyStories parquet
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        path="${{ steps.corpus.outputs.path }}"
+        mkdir -p "$(dirname "$path")"
+        tmp="${path}.tmp.$$"
+        curl --silent --show-error --fail --location --retry 3 --output "$tmp" "${{ steps.corpus.outputs.url }}"
+        mv "$tmp" "$path"
+
+    - name: Export TinyStories path
+      shell: bash
+      run: echo "ONPAIR_TINYSTORIES_PARQUET=${{ steps.corpus.outputs.path }}" >> "$GITHUB_ENV"
