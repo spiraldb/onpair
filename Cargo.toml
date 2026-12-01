@@ -57,3 +57,7 @@ harness = false
 [[bench]]
 name = "clickbench"
 harness = false
+
+[[bench]]
+name = "tinystories"
+harness = false

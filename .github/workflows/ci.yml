@@ -64,6 +64,8 @@ jobs:
             filter: "tpch\\.rs::train_and_compress"
           - name: parse, decompress, clickbench
             filter: "tpch\\.rs::(parse|decompress_all)|clickbench\\.rs::"
+          - name: tinystories
+            filter: "tinystories\\.rs::"
     runs-on:
       - runs-on=${{ github.run_id }}
       - family=c7i.8xlarge
@@ -75,6 +77,10 @@ jobs:
 
       - name: Install Codspeed
         uses: ./.github/actions/setup-codspeed
+
+      - name: Cache TinyStories corpus
+        if: matrix.shard.name == 'tinystories'
+        uses: ./.github/actions/cache-tinystories
 
       - name: Build benchmarks
         env:
@@ -118,6 +124,9 @@ jobs:
 
       - name: Install Codspeed
         uses: ./.github/actions/setup-codspeed
+
+      - name: Cache TinyStories corpus
+        uses: ./.github/actions/cache-tinystories
 
       - name: Build benchmarks
         env:
