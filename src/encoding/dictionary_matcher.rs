@@ -6,8 +6,8 @@
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
-    _mm256_andnot_si256, _mm256_castsi256_pd, _mm256_cmpeq_epi64, _mm256_cmpgt_epi64,
-    _mm256_movemask_pd, _mm256_or_si256, _mm256_set1_epi64x, _mm256_xor_si256,
+    _MM_HINT_T0, _mm_prefetch, _mm256_andnot_si256, _mm256_castsi256_pd, _mm256_cmpeq_epi64,
+    _mm256_cmpgt_epi64, _mm256_movemask_pd, _mm256_or_si256, _mm256_set1_epi64x, _mm256_xor_si256,
     _mm512_cmpeq_epu64_mask, _mm512_cmple_epu64_mask, _mm512_cmplt_epu64_mask, _mm512_set1_epi64,
 };
 use std::hint::select_unpredictable;
@@ -41,36 +41,29 @@ const PREFIX_SLOTS: usize = 1 << 16;
 /// first key of every block is copied into a small sample array that stays in
 /// cache. A direct table on the first two bytes gives the range of tokens to
 /// search for `q`. A binary search over the samples of that range finds the
-/// block of `q`. AVX-512F finishes the sample search and searches that block
-/// with eight-wide rank counts; the scalar path uses binary search throughout.
-/// A search reads one block that may miss the cache.
-/// An alternative eight-way tree over the same block separators avoids the
-/// remaining binary steps in large ranges. The two-byte table acts as a trie
-/// root; equal block ranges share a tree. Tree descent may finish lanes at
-/// different depths, so the parser selects it only when sampled heights agree.
-/// The scalar path retains the original branch-free binary comparisons; see
-/// [`advance_if_le`].
+/// block of `q`. AVX-512 and AVX2 finish the sample search and search that
+/// block with eight-wide rank counts; the scalar path uses branch-free binary
+/// comparisons throughout (see [`advance_if_le`]). A search reads one block
+/// that may miss the cache.
 #[derive(Debug, Clone)]
 pub(crate) struct DictionaryMatcher {
     /// Token keys in dictionary order, then `u128::MAX` up to a whole block.
     blocks: Vec<KeyBlock>,
-    /// Roots of eight-way predecessor trees, shared by equal block ranges.
-    #[cfg(target_arch = "x86_64")]
-    roots: Vec<u32>,
-    #[cfg(target_arch = "x86_64")]
-    tree: Vec<KeyBlock>,
-    /// Child base, valid separator mask, and whether children are leaf blocks.
-    #[cfg(target_arch = "x86_64")]
-    tree_meta: Vec<u64>,
     /// First key of each block, in columns, including seven trailing pad blocks.
+    #[cfg(target_arch = "x86_64")]
     samples_hi: Vec<u64>,
+    #[cfg(target_arch = "x86_64")]
     samples_lo: Vec<u64>,
+    /// First key of each block as whole keys, so a scalar binary search step
+    /// reads one cache line without allocating a second sample copy on x86-64.
+    #[cfg(not(target_arch = "x86_64"))]
+    samples: Vec<u128>,
     /// Per 2-byte prefix `p`: the block of the last token before the tokens
     /// whose keys start with `p` (block 0 if there is none). The block of the
     /// last token with prefix `p` is then `first_blocks[p + 1]`.
     first_blocks: Box<[u16; PREFIX_SLOTS + 1]>,
-    /// Prefix metadata of each token, in dictionary order, then of each pad.
-    chains: Vec<PrefixChain>,
+    /// Prefix metadata of each token block, aligned to one 64-byte cache line.
+    chains: Vec<ChainBlock>,
     /// Proper prefix paths, shared by tokens with the same parent.
     prefix_ids: Vec<Token>,
     single_byte_only: bool,
@@ -133,6 +126,13 @@ struct PrefixChain {
 
 // The vector parser loads a chain as one little-endian 64-bit word.
 const _: () = assert!(std::mem::size_of::<PrefixChain>() == 8);
+
+/// One block's eight [`PrefixChain`] entries in a single 64-byte cache line.
+#[derive(Copy, Clone, Debug)]
+#[repr(align(64))]
+struct ChainBlock([PrefixChain; BLOCK_KEYS]);
+
+const _: () = assert!(std::mem::size_of::<ChainBlock>() == 64);
 struct PrefixPool {
     bases: Vec<u32>,
     ids: Vec<Token>,
@@ -265,58 +265,30 @@ impl DictionaryMatcher {
                 lo: std::array::from_fn(|i| chunk[i] as u64),
             })
             .collect();
-        let samples_hi = blocks.iter().map(|block| block.hi[0]).collect();
-        let samples_lo = blocks.iter().map(|block| block.lo[0]).collect();
-
+        let chain_blocks: Vec<ChainBlock> = chains
+            .as_chunks::<BLOCK_KEYS>()
+            .0
+            .iter()
+            .copied()
+            .map(ChainBlock)
+            .collect();
         #[cfg(target_arch = "x86_64")]
-        let (roots, tree, tree_meta) = {
-            // The first separator of every candidate range is <= its query. Each
-            // node partitions contiguous blocks into up to eight contiguous groups.
-            let mut roots = Vec::with_capacity(PREFIX_SLOTS);
-            let mut tree = Vec::new();
-            let mut tree_meta = Vec::new();
-            let mut cache = std::collections::HashMap::new();
-            for p in 0..PREFIX_SLOTS {
-                let first = first_blocks[p] as usize;
-                let last = first_blocks[p + 1] as usize;
-                let link = if first == last {
-                    0x8000_0000 | first as u32
-                } else {
-                    *cache.entry((first, last)).or_insert_with(|| {
-                        let id = tree.len();
-                        tree.push(KeyBlock {
-                            hi: [u64::MAX; 8],
-                            lo: [u64::MAX; 8],
-                        });
-                        tree_meta.push(0);
-                        build_node(
-                            id,
-                            first,
-                            last - first + 1,
-                            &blocks,
-                            &mut tree,
-                            &mut tree_meta,
-                        );
-                        id as u32
-                    })
-                };
-                roots.push(link);
-            }
-            (roots, tree, tree_meta)
-        };
+        let samples_hi = blocks.iter().map(|block| block.hi[0]).collect();
+        #[cfg(target_arch = "x86_64")]
+        let samples_lo = blocks.iter().map(|block| block.lo[0]).collect();
+        #[cfg(not(target_arch = "x86_64"))]
+        let samples = blocks.iter().map(|block| block.key(0)).collect();
 
         Self {
-            #[cfg(target_arch = "x86_64")]
-            roots,
-            #[cfg(target_arch = "x86_64")]
-            tree,
-            #[cfg(target_arch = "x86_64")]
-            tree_meta,
             blocks,
+            #[cfg(target_arch = "x86_64")]
             samples_hi,
+            #[cfg(target_arch = "x86_64")]
             samples_lo,
+            #[cfg(not(target_arch = "x86_64"))]
+            samples,
             first_blocks: first_blocks.into_boxed_slice().try_into().unwrap(),
-            chains,
+            chains: chain_blocks,
             prefix_ids: {
                 // A spare entry keeps a 32-bit load at the last entry in bounds.
                 let mut ids = prefix_pool.ids;
@@ -343,22 +315,6 @@ impl DictionaryMatcher {
             chains: self.chains.as_ptr().cast(),
             prefix_ids: self.prefix_ids.as_ptr().cast(),
         }
-    }
-
-    /// Estimate whether tree searches will have a predictable common height.
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) fn prefers_tree(&self, bytes: &[u8]) -> bool {
-        // A mixed tree height makes per-lane completion branches unpredictable.
-        // Require one height in at least seven eighths of the sampled windows.
-        let mut depths = [0usize; 6];
-        for j in 0..64 {
-            let at = bytes.len().saturating_sub(1) * j / 64;
-            let prefix = (window_key(bytes, at) >> 112) as usize;
-            let n = self.first_blocks[prefix + 1] as usize + 1 - self.first_blocks[prefix] as usize;
-            let depth = (usize::BITS - n.saturating_sub(1).leading_zeros()).div_ceil(3) as usize;
-            depths[depth] += 1;
-        }
-        depths.into_iter().max().unwrap_or(0) >= 56
     }
 
     /// A complete dictionary with exactly 256 tokens assigns each byte its value.
@@ -389,20 +345,6 @@ impl DictionaryMatcher {
         win: &[usize; K],
     ) -> [(Token, usize); K] {
         self.find_all_with(Search::Scalar, bytes, at, win)
-    }
-
-    /// [`Self::find_all`] with the AVX-512 prefix trees. The token proves that
-    /// the CPU supports AVX-512.
-    #[cfg(target_arch = "x86_64")]
-    #[inline(always)]
-    pub(crate) fn find_all_avx512<const K: usize>(
-        &self,
-        avx512: Avx512,
-        bytes: &[u8],
-        at: &[usize; K],
-        win: &[usize; K],
-    ) -> [(Token, usize); K] {
-        self.find_all_with(Search::Tree(avx512), bytes, at, win)
     }
 
     /// [`Self::find_all`] with the flat AVX-512 sample rank. The token proves
@@ -450,10 +392,6 @@ impl DictionaryMatcher {
         for j in 0..K {
             key[j] = window_key(bytes, at[j]);
         }
-        #[cfg(target_arch = "x86_64")]
-        if let Search::Tree(avx512) = search {
-            return self.find_tree(avx512, &key, win);
-        }
 
         // Candidate blocks: from the block of the last token before the
         // input's 2-byte prefix to the block of the last token with that
@@ -483,8 +421,14 @@ impl DictionaryMatcher {
             for j in 0..K {
                 let half = size[j] / 2;
                 let mid = base[j] + half;
+                // Keep one 128 KiB sample representation hot in L2 per target:
+                // x86-64 rank modes reuse `samples_hi`/`samples_lo` below, so
+                // loading from them avoids pulling a second 128 KiB array into L2.
+                #[cfg(target_arch = "x86_64")]
                 let sample =
                     (u128::from(self.samples_hi[mid]) << 64) | u128::from(self.samples_lo[mid]);
+                #[cfg(not(target_arch = "x86_64"))]
+                let sample = self.samples[mid];
                 base[j] = advance_if_le(sample, key[j], base[j], half);
                 size[j] -= half;
             }
@@ -498,7 +442,7 @@ impl DictionaryMatcher {
         match search {
             Search::Scalar => {}
 
-            Search::Rank(avx512) | Search::Tree(avx512) => {
+            Search::Rank(avx512) => {
                 for j in 0..K {
                     base[j] += rank8(
                         avx512,
@@ -521,6 +465,31 @@ impl DictionaryMatcher {
             }
         }
 
+        // The eight prefix chains of the block occupy one 64-byte cache line.
+        // Start its load now, so that it overlaps the search in the block.
+        #[cfg(target_arch = "aarch64")]
+        for j in 0..K {
+            let line = self.chains[base[j]].0.as_ptr();
+            // SAFETY: a prefetch only hints the cache; the address is in bounds.
+            unsafe {
+                std::arch::asm!(
+                    "prfm pldl1keep, [{line}]",
+                    line = in(reg) line,
+                    options(nostack, preserves_flags, readonly),
+                );
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if matches!(search, Search::RankAvx2(_)) && self.chains.len() > 512 {
+            for j in 0..K {
+                let line = self.chains[base[j]].0.as_ptr();
+                // SAFETY: a prefetch only hints the cache; the address is in bounds.
+                unsafe {
+                    _mm_prefetch(line.cast(), _MM_HINT_T0);
+                }
+            }
+        }
+
         // Keys are sorted, the block starts with a key `<=` the input key, and
         // the next block starts with a larger one. So `q` is the last key of
         // the block that is `<=` the input key. Only MAX padding blocks can
@@ -539,7 +508,7 @@ impl DictionaryMatcher {
             }
 
             #[cfg(target_arch = "x86_64")]
-            Search::Rank(avx512) | Search::Tree(avx512) => {
+            Search::Rank(avx512) => {
                 for j in 0..K {
                     let block = &self.blocks[base[j]];
                     slot[j] = rank8(avx512, &block.hi, &block.lo, key[j]);
@@ -555,18 +524,16 @@ impl DictionaryMatcher {
             }
         }
 
-        let mut q = [0usize; K];
         let mut fits_out = [0u32; K];
         let mut len = [0usize; K];
         for j in 0..K {
-            q[j] = base[j] * BLOCK_KEYS + slot[j];
             let found = self.blocks[base[j]].key(slot[j]);
 
             let common = ((found ^ key[j]).leading_zeros() / 8) as usize;
             let max_len = common.min(win[j]);
 
             // `max_len >= 1` and bit 0 is always set, so `fits` is never zero.
-            let fits = u32::from(self.chains[q[j]].lens) & ((1u32 << max_len) - 1);
+            let fits = u32::from(self.chains[base[j]].0[slot[j]].lens) & ((1u32 << max_len) - 1);
             fits_out[j] = fits;
             len[j] = (u32::BITS - fits.leading_zeros()) as usize;
         }
@@ -578,60 +545,11 @@ impl DictionaryMatcher {
         let mut found = [(0, 0); K];
         for j in 0..K {
             found[j] = (
-                self.chains[q[j]].code(&self.prefix_ids, fits_out[j]),
+                self.chains[base[j]].0[slot[j]].code(&self.prefix_ids, fits_out[j]),
                 len[j],
             );
         }
         found
-    }
-    #[cfg(target_arch = "x86_64")]
-    #[inline(always)]
-    fn find_tree<const K: usize>(
-        &self,
-        avx512: Avx512,
-        key: &[u128; K],
-        win: &[usize; K],
-    ) -> [(Token, usize); K] {
-        let mut refs: [u32; K] = std::array::from_fn(|j| self.roots[(key[j] >> 112) as usize]);
-        loop {
-            let mut busy = false;
-            for j in 0..K {
-                if refs[j] & 0x8000_0000 == 0 {
-                    let idx = refs[j] as usize;
-                    let node = &self.tree[idx];
-                    let meta = self.tree_meta[idx];
-                    // A node has eight entries in each column; bit zero is
-                    // valid and its key is <= this query.
-                    let slot = rank8_masked(avx512, &node.hi, &node.lo, key[j], (meta >> 32) as u8);
-                    refs[j] = (meta as u32 + slot as u32) | (((meta >> 40) as u32 & 1) << 31);
-                    busy |= refs[j] & 0x8000_0000 == 0;
-                }
-            }
-            if !busy {
-                break;
-            }
-        }
-        let base: [usize; K] = std::array::from_fn(|j| (refs[j] & 0x7fff_ffff) as usize);
-        let slot: [usize; K] = std::array::from_fn(|j| {
-            // A leaf has eight entries and starts <= this query.
-            let b = &self.blocks[base[j]];
-            rank8(avx512, &b.hi, &b.lo, key[j])
-        });
-        let q: [usize; K] = std::array::from_fn(|j| base[j] * 8 + slot[j]);
-        let mut fits_out = [0u32; K];
-        let len: [usize; K] = std::array::from_fn(|j| {
-            let found = self.blocks[base[j]].key(slot[j]);
-            let common = ((found ^ key[j]).leading_zeros() / 8) as usize;
-            let fits = self.chains[q[j]].lens as u32 & ((1u32 << common.min(win[j])) - 1);
-            fits_out[j] = fits;
-            (u32::BITS - fits.leading_zeros()) as usize
-        });
-        std::array::from_fn(|j| {
-            (
-                self.chains[q[j]].code(&self.prefix_ids, fits_out[j]),
-                len[j],
-            )
-        })
     }
 }
 
@@ -644,10 +562,6 @@ enum Search {
     /// Rank the last eight samples and the block keys with AVX-512.
     #[cfg(target_arch = "x86_64")]
     Rank(Avx512),
-
-    /// Walk the eight-way prefix trees with AVX-512.
-    #[cfg(target_arch = "x86_64")]
-    Tree(Avx512),
 
     /// Rank the last eight samples and the block keys with AVX2.
     #[cfg(target_arch = "x86_64")]
@@ -780,71 +694,6 @@ fn window_key(bytes: &[u8], at: usize) -> u128 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-fn build_node(
-    id: usize,
-    first: usize,
-    count: usize,
-    blocks: &[KeyBlock],
-    tree: &mut Vec<KeyBlock>,
-    meta: &mut Vec<u64>,
-) {
-    let mut stride = 1;
-    while stride * 8 < count {
-        stride *= 8;
-    }
-    let children = count.div_ceil(stride);
-    let child_base = if stride == 1 {
-        first
-    } else {
-        let base = tree.len();
-        tree.resize(
-            base + children,
-            KeyBlock {
-                hi: [u64::MAX; 8],
-                lo: [u64::MAX; 8],
-            },
-        );
-        meta.resize(base + children, 0);
-        base
-    };
-    for j in 0..children {
-        let b = first + j * stride;
-        tree[id].hi[j] = blocks[b].hi[0];
-        tree[id].lo[j] = blocks[b].lo[0];
-        if stride > 1 {
-            build_node(
-                child_base + j,
-                b,
-                stride.min(count - j * stride),
-                blocks,
-                tree,
-                meta,
-            );
-        }
-    }
-    // Low 32 bits index contiguous children, bits 32..39 mark separators,
-    // and bit 40 distinguishes leaf blocks from internal nodes.
-    meta[id] = child_base as u64
-        | ((((1u32 << children) - 1) as u64) << 32)
-        | (u64::from(stride == 1) << 40);
-}
-#[cfg(target_arch = "x86_64")]
-fearless_simd::kernel!(
-    /// [`rank8`] over the entries whose bit is set in `valid`.
-    #[inline(always)]
-    fn rank8_masked(avx512: Avx512, hi: &[u64], lo: &[u64], key: u128, valid: u8) -> usize {
-        let hi = u64x8::from_slice(avx512, hi).into();
-        let lo = u64x8::from_slice(avx512, lo).into();
-        let kh = _mm512_set1_epi64((key >> 64) as i64);
-        let kl = _mm512_set1_epi64(key as i64);
-
-        let le = _mm512_cmplt_epu64_mask(hi, kh)
-            | (_mm512_cmpeq_epu64_mask(hi, kh) & _mm512_cmple_epu64_mask(lo, kl));
-        (le & valid).count_ones() as usize - 1
-    }
-);
-
 #[cfg(test)]
 mod tests {
     use hegel::TestCase;
@@ -891,7 +740,7 @@ mod tests {
         }
         #[cfg(target_arch = "x86_64")]
         if let Some(avx512) = fearless_simd::Level::new().as_avx512() {
-            let simd = matcher.find_all_avx512(avx512, bytes, at, win);
+            let simd = matcher.find_all_rank(avx512, bytes, at, win);
             assert_eq!(simd, scalar);
         }
 
