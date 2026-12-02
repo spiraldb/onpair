@@ -100,6 +100,7 @@ pub(crate) struct FlatMatcher {
 const BLOCK_KEYS: usize = 8;
 
 /// One aligned block of key columns.
+#[cfg(target_arch = "x86_64")]
 #[derive(Copy, Clone, Debug)]
 #[repr(align(128))]
 struct KeyBlock {
@@ -107,10 +108,26 @@ struct KeyBlock {
     lo: [u64; BLOCK_KEYS],
 }
 
+#[cfg(target_arch = "x86_64")]
 impl KeyBlock {
     #[inline(always)]
     fn key(&self, slot: usize) -> u128 {
         (u128::from(self.hi[slot]) << 64) | u128::from(self.lo[slot])
+    }
+}
+
+/// One aligned block of whole keys on non-x86_64 targets, so each scalar
+/// binary-search step loads one `u128` from a single cache line.
+#[cfg(not(target_arch = "x86_64"))]
+#[derive(Copy, Clone, Debug)]
+#[repr(align(128))]
+struct KeyBlock([u128; BLOCK_KEYS]);
+
+#[cfg(not(target_arch = "x86_64"))]
+impl KeyBlock {
+    #[inline(always)]
+    fn key(&self, slot: usize) -> u128 {
+        self.0[slot]
     }
 }
 
@@ -212,32 +229,32 @@ impl DictionaryMatcher {
             chains.push(PrefixChain::new(dict, &chain, &mut prefix_pool));
         }
 
-        // `starts[p]` is the first token whose 2-byte prefix is `p` or larger.
-        let mut starts = vec![0usize; PREFIX_SLOTS + 1];
-        for &key in &keys[..n] {
-            starts[(key >> 112) as usize + 1] += 1;
-        }
-        for p in 0..PREFIX_SLOTS {
-            starts[p + 1] += starts[p];
-        }
-
+        // `keys[..n]` is sorted, so 2-byte prefixes are non-decreasing.
         // At most 2^16 tokens, so at most 2^13 blocks: a block fits a `u16`.
-        let first_blocks: Vec<u16> = starts
-            .iter()
-            .map(|&start| ((start.max(1) - 1) / BLOCK_KEYS) as u16)
-            .collect();
+        let mut first_blocks = vec![0u16; PREFIX_SLOTS + 1];
+        #[cfg(target_arch = "x86_64")]
+        let mut token_bounds = vec![0u16; PREFIX_SLOTS + 4];
+        let mut prev_prefix = 0usize;
+        for (i, &key) in keys[..n].iter().enumerate() {
+            let prefix = (key >> 112) as usize;
+            if prefix > prev_prefix {
+                let last_before = i.saturating_sub(1);
+                first_blocks[prev_prefix + 1..=prefix].fill((last_before / BLOCK_KEYS) as u16);
+                #[cfg(target_arch = "x86_64")]
+                token_bounds[prev_prefix + 1..=prefix].fill(last_before as u16);
+                prev_prefix = prefix;
+            }
+        }
+        let last = n.saturating_sub(1);
+        first_blocks[prev_prefix + 1..=PREFIX_SLOTS].fill((last / BLOCK_KEYS) as u16);
+        #[cfg(target_arch = "x86_64")]
+        token_bounds[prev_prefix + 1..=PREFIX_SLOTS].fill(last as u16);
 
         #[cfg(target_arch = "x86_64")]
-        let (keys_hi, keys_lo, token_bounds) = {
-            let hi = keys[..n].iter().map(|&key| (key >> 64) as u64).collect();
-            let lo = keys[..n].iter().map(|&key| key as u64).collect();
-            let bounds = starts
-                .iter()
-                .map(|&start| (start.max(1) - 1) as u16)
-                .chain([0; 3])
-                .collect();
-            (hi, lo, bounds)
-        };
+        let (keys_hi, keys_lo) = (
+            keys[..n].iter().map(|&key| (key >> 64) as u64).collect(),
+            keys[..n].iter().map(|&key| key as u64).collect(),
+        );
 
         // At least one `u128::MAX` pads the last block, so a search past the
         // last token stops there.
@@ -256,6 +273,7 @@ impl DictionaryMatcher {
         keys.resize(keys.len() + (BLOCK_KEYS - 1) * BLOCK_KEYS, u128::MAX);
         chains.resize(keys.len(), PrefixChain::new(dict, &chain, &mut prefix_pool));
 
+        #[cfg(target_arch = "x86_64")]
         let blocks: Vec<KeyBlock> = keys
             .as_chunks::<BLOCK_KEYS>()
             .0
@@ -264,6 +282,14 @@ impl DictionaryMatcher {
                 hi: std::array::from_fn(|i| (chunk[i] >> 64) as u64),
                 lo: std::array::from_fn(|i| chunk[i] as u64),
             })
+            .collect();
+        #[cfg(not(target_arch = "x86_64"))]
+        let blocks: Vec<KeyBlock> = keys
+            .as_chunks::<BLOCK_KEYS>()
+            .0
+            .iter()
+            .copied()
+            .map(KeyBlock)
             .collect();
         let chain_blocks: Vec<ChainBlock> = chains
             .as_chunks::<BLOCK_KEYS>()
