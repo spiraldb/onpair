@@ -103,8 +103,7 @@ struct DynamicThresholdController {
 }
 
 impl DynamicThresholdController {
-    fn new(capacity: usize, total_bytes: usize, scan_fraction: f64) -> Self {
-        let scan_budget = (total_bytes as f64 * scan_fraction) as usize;
+    fn new(capacity: usize, scan_budget: usize) -> Self {
         let check_interval = (capacity / 128).max(64);
         Self {
             capacity,
@@ -185,9 +184,16 @@ impl DynamicThresholdController {
 // train()
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn scan_budget(threshold: ThresholdSpec, total_bytes: usize) -> Option<usize> {
+fn scan_budget(
+    threshold: ThresholdSpec,
+    total_bytes: usize,
+    dict_capacity: usize,
+) -> Option<usize> {
     match threshold {
-        ThresholdSpec::Dynamic(dt) => Some((total_bytes as f64 * dt.sample_fraction) as usize),
+        ThresholdSpec::Dynamic(dt) => {
+            let raw = (total_bytes as f64 * dt.sample_fraction) as usize;
+            Some(raw.min(dict_capacity * 128))
+        }
         ThresholdSpec::Fixed(_) => None,
     }
 }
@@ -234,6 +240,7 @@ fn make_training_blocks<R: Rows + ?Sized>(
     rows: &R,
     threshold: ThresholdSpec,
     total_bytes: usize,
+    dict_capacity: usize,
     seed: u64,
 ) -> (Vec<u32>, usize) {
     let n = rows.num_rows();
@@ -242,13 +249,17 @@ fn make_training_blocks<R: Rows + ?Sized>(
     }
     let block_rows = training_block_rows(n, total_bytes);
     let num_blocks = n.div_ceil(block_rows);
-    let scan_budget = scan_budget(threshold, total_bytes);
-    let mut shuffle_k = match threshold {
-        ThresholdSpec::Dynamic(dt) => {
-            (((dt.sample_fraction * 2.0).min(1.0) * num_blocks as f64) as usize + 64)
-                .min(num_blocks)
+    let scan_budget = scan_budget(threshold, total_bytes, dict_capacity);
+    let mut shuffle_k = match scan_budget {
+        Some(budget) => {
+            let frac = if total_bytes > 0 {
+                (budget as f64 / total_bytes as f64).min(1.0)
+            } else {
+                1.0
+            };
+            (((frac * 2.0).min(1.0) * num_blocks as f64) as usize + 64).min(num_blocks)
         }
-        ThresholdSpec::Fixed(_) => num_blocks,
+        None => num_blocks,
     };
 
     loop {
@@ -299,11 +310,13 @@ fn block_rows_iter<'a, R: Rows + ?Sized>(
 /// `9..=16`.
 pub(crate) fn train<R: Rows + ?Sized>(rows: &R, cfg: &TrainingConfig) -> TrainResult {
     let total_bytes = rows.total_bytes();
+    let dict_capacity = max_dict_size(cfg.max_dict_bits);
     let seed = cfg.seed.unwrap_or_else(|| {
         use rand::RngExt;
         rand::rng().random()
     });
-    let (blocks, block_rows) = make_training_blocks(rows, cfg.threshold, total_bytes, seed);
+    let (blocks, block_rows) =
+        make_training_blocks(rows, cfg.threshold, total_bytes, dict_capacity, seed);
     discover_tokens(block_rows_iter(rows, &blocks, block_rows), cfg, total_bytes)
 }
 
@@ -329,13 +342,14 @@ fn discover_tokens<'a>(
 
     let mut threshold: u8;
     let mut dyn_ctrl: Option<DynamicThresholdController> = None;
+    let budget = scan_budget(cfg.threshold, total_bytes, dict_capacity);
     match cfg.threshold {
         ThresholdSpec::Fixed(ft) => {
             threshold = ft.value;
         }
-        ThresholdSpec::Dynamic(dt) => {
+        ThresholdSpec::Dynamic(_) => {
             let capacity = dict_capacity - 256;
-            let ctrl = DynamicThresholdController::new(capacity, total_bytes, dt.sample_fraction);
+            let ctrl = DynamicThresholdController::new(capacity, budget.unwrap_or(total_bytes));
             threshold = ctrl.get();
             dyn_ctrl = Some(ctrl);
         }
@@ -345,7 +359,7 @@ fn discover_tokens<'a>(
     // about one live pair per 20 scanned bytes, bounded by `dict_capacity * 6`
     // so small dictionary budgets stay inside L2 instead of allocating a
     // megabyte-scale table.
-    let scanned = scan_budget(cfg.threshold, total_bytes).unwrap_or(total_bytes);
+    let scanned = budget.unwrap_or(total_bytes);
     let pair_capacity = (scanned / 20).min(dict_capacity * 6).clamp(1024, 1 << 20);
     let mut freq = PairFrequencies::with_capacity(pair_capacity);
 
@@ -850,11 +864,11 @@ pub(crate) mod tests {
                 let threshold = ThresholdSpec::Dynamic(DynamicThreshold {
                     sample_fraction: fraction,
                 });
-                let (b1, r1) = make_training_blocks(&rows, threshold, total_bytes, 42);
-                let (b2, r2) = make_training_blocks(&rows, threshold, total_bytes, 42);
+                let (b1, r1) = make_training_blocks(&rows, threshold, total_bytes, 4096, 42);
+                let (b2, r2) = make_training_blocks(&rows, threshold, total_bytes, 4096, 42);
                 assert_eq!((b1.as_slice(), r1), (b2.as_slice(), r2));
                 let sampled: usize = block_rows_iter(&rows, &b1, r1).map(|r| r.len()).sum();
-                let budget = scan_budget(threshold, total_bytes).unwrap();
+                let budget = scan_budget(threshold, total_bytes, 4096).unwrap();
                 assert!(sampled >= budget);
             }
         }
