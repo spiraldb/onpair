@@ -12,9 +12,6 @@
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
 
-use rand::SeedableRng;
-use rand::seq::SliceRandom;
-
 use crate::core::dictionary::{CompactDictionary, Dictionary, pad_raw};
 use crate::core::types::MAX_TOKEN_SIZE;
 use crate::encoding::config::{ThresholdSpec, TrainingConfig};
@@ -195,96 +192,106 @@ fn scan_budget(threshold: ThresholdSpec, total_bytes: usize) -> Option<usize> {
     }
 }
 
-/// Build the randomized row order consumed by training and return the first
-/// selected position. Dynamic training only partially shuffles the row ids: the
-/// selected, randomly permuted rows occupy `order[selected_start..]` and are the
-/// only rows the byte-budgeted scan consumes. If unusually skewed row lengths
-/// leave that selection short of the byte budget, retry with a larger partial
-/// sample instead of falling through into the unshuffled remainder.
-fn make_training_order<R: Rows + ?Sized>(
+/// Target contiguous byte span per sampled block. Large enough that sequential
+/// prefetching hides DRAM latency and eliminates scattered per-row copies, small
+/// enough to sample hundreds of independent regions across the column.
+const TARGET_BLOCK_BYTES: usize = 4096;
+
+/// Fast non-cryptographic PRNG for sampling block indices.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    #[inline(always)]
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    #[inline(always)]
+    fn next_usize(&mut self, bound: usize) -> usize {
+        ((u128::from(self.next_u64()) * bound as u128) >> 64) as usize
+    }
+}
+
+/// Choose how many contiguous rows form one training sample block.
+fn training_block_rows(num_rows: usize, total_bytes: usize) -> usize {
+    if num_rows == 0 {
+        return 1;
+    }
+    let avg_row = (total_bytes / num_rows).max(1);
+    (TARGET_BLOCK_BYTES / avg_row)
+        .clamp(1, 256)
+        .min((num_rows / 64).max(1))
+}
+
+/// Build a randomized order of contiguous row blocks (`block_rows` rows each)
+/// and return `(blocks, block_rows)` where `blocks` holds the selected block
+/// indices to scan in order.
+fn make_training_blocks<R: Rows + ?Sized>(
     rows: &R,
     threshold: ThresholdSpec,
     total_bytes: usize,
     seed: u64,
 ) -> (Vec<u32>, usize) {
     let n = rows.num_rows();
+    if n == 0 {
+        return (Vec::new(), 1);
+    }
+    let block_rows = training_block_rows(n, total_bytes);
+    let num_blocks = n.div_ceil(block_rows);
     let scan_budget = scan_budget(threshold, total_bytes);
     let mut shuffle_k = match threshold {
         ThresholdSpec::Dynamic(dt) => {
-            (((dt.sample_fraction * 2.0).min(1.0) * n as f64) as usize + 1024).min(n)
+            (((dt.sample_fraction * 2.0).min(1.0) * num_blocks as f64) as usize + 64)
+                .min(num_blocks)
         }
-        ThresholdSpec::Fixed(_) => n,
+        ThresholdSpec::Fixed(_) => num_blocks,
     };
 
     loop {
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        {
-            // `partial_shuffle` returns the selected, randomly permuted slice
-            // first. rand stores that slice in the final `shuffle_k` positions.
-            let (selected, _) = order.partial_shuffle(&mut rng, shuffle_k);
-            debug_assert_eq!(selected.len(), shuffle_k);
+        let mut order: Vec<u32> = (0..num_blocks as u32).collect();
+        let mut rng = SplitMix64(seed);
+        for i in 0..shuffle_k {
+            let j = i + rng.next_usize(num_blocks - i);
+            order.swap(i, j);
         }
-        let selected_start = n - shuffle_k;
+        order.truncate(shuffle_k);
 
         let Some(scan_budget) = scan_budget else {
-            return (order, selected_start);
+            return (order, block_rows);
         };
-        let selected_bytes = order[selected_start..]
-            .iter()
-            .map(|&idx| rows.row(idx as usize).len())
-            .sum::<usize>();
-        if selected_bytes > scan_budget || shuffle_k == n {
-            return (order, selected_start);
+        if shuffle_k == num_blocks {
+            return (order, block_rows);
         }
-
-        // Rare guard for highly skewed row sizes. Normal dynamic training
-        // selects roughly twice the expected row count and returns on the first
-        // pass, retaining O(shuffle_k) random-swap work.
-        shuffle_k = shuffle_k.saturating_mul(2).min(n);
+        let mut selected_bytes = 0usize;
+        for &b in &order {
+            let start = b as usize * block_rows;
+            let end = (start + block_rows).min(n);
+            for idx in start..end {
+                selected_bytes += rows.row(idx).len();
+            }
+            if selected_bytes > scan_budget {
+                return (order, block_rows);
+            }
+        }
+        shuffle_k = shuffle_k.saturating_mul(2).min(num_blocks);
     }
 }
 
-fn selected_rows<'a, R: Rows + ?Sized>(
+fn block_rows_iter<'a, R: Rows + ?Sized>(
     rows: &'a R,
-    order: &'a [u32],
-) -> impl ExactSizeIterator<Item = &'a [u8]> + 'a {
-    order.iter().map(move |&idx| rows.row(idx as usize))
-}
-
-struct GatheredSample {
-    bytes: Vec<u8>,
-    offsets: Vec<usize>,
-}
-
-impl GatheredSample {
-    fn rows(&self) -> impl ExactSizeIterator<Item = &[u8]> {
-        self.offsets
-            .windows(2)
-            .map(|bounds| &self.bytes[bounds[0]..bounds[1]])
-    }
-}
-
-/// Copy a budgeted random sample into scan order for sequential access.
-fn gather_sample<'a>(
-    rows: impl ExactSizeIterator<Item = &'a [u8]>,
-    budget: usize,
-) -> GatheredSample {
-    let mut bytes = Vec::with_capacity(budget);
-    let mut offsets = Vec::with_capacity(rows.len().min(1024) + 1);
-    offsets.push(0);
-    for row in rows {
-        if bytes.len() > budget {
-            break;
-        }
-        let len = row.len();
-        if bytes.len() + len > bytes.capacity() {
-            bytes.reserve_exact(len);
-        }
-        bytes.extend_from_slice(row);
-        offsets.push(bytes.len());
-    }
-    GatheredSample { bytes, offsets }
+    blocks: &'a [u32],
+    block_rows: usize,
+) -> impl Iterator<Item = &'a [u8]> + 'a {
+    let n = rows.num_rows();
+    blocks.iter().flat_map(move |&b| {
+        let start = b as usize * block_rows;
+        let end = (start + block_rows).min(n);
+        (start..end).map(move |idx| rows.row(idx))
+    })
 }
 
 /// Discover merge tokens via frequency-threshold scanning, then sort the
@@ -296,17 +303,8 @@ pub(crate) fn train<R: Rows + ?Sized>(rows: &R, cfg: &TrainingConfig) -> TrainRe
         use rand::RngExt;
         rand::rng().random()
     });
-    let (order, selected_start) = make_training_order(rows, cfg.threshold, total_bytes, seed);
-    let selected_order = &order[selected_start..];
-
-    if let Some(budget) =
-        scan_budget(cfg.threshold, total_bytes).filter(|&budget| budget <= total_bytes / 2)
-    {
-        let sample = gather_sample(selected_rows(rows, selected_order), budget);
-        discover_tokens(sample.rows(), cfg, total_bytes)
-    } else {
-        discover_tokens(selected_rows(rows, selected_order), cfg, total_bytes)
-    }
+    let (blocks, block_rows) = make_training_blocks(rows, cfg.threshold, total_bytes, seed);
+    discover_tokens(block_rows_iter(rows, &blocks, block_rows), cfg, total_bytes)
 }
 
 fn discover_tokens<'a>(
@@ -542,6 +540,9 @@ fn write_tokens(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use rand::SeedableRng;
+    use rand::seq::SliceRandom;
+
     use super::*;
 
     use crate::core::dictionary::{CompactDictionaryView, DictionaryView};
@@ -830,7 +831,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn gathered_and_in_place_scans_agree() {
+    fn block_sampling_meets_budget_and_is_deterministic() {
         let corpora: Vec<Vec<Vec<u8>>> = vec![
             make_user_strings(400)
                 .into_iter()
@@ -845,27 +846,16 @@ pub(crate) mod tests {
             let raw = make_raw(corpus);
             let rows = ArrowRows::new(&raw.data, &raw.offsets);
             let total_bytes = rows.total_bytes();
-
-            for bits in [9u8, 12, 16] {
-                for fraction in [0.15, 0.5, 1.0] {
-                    let cfg = TrainingConfig {
-                        max_dict_bits: bits,
-                        threshold: ThresholdSpec::Dynamic(DynamicThreshold {
-                            sample_fraction: fraction,
-                        }),
-                        seed: Some(42),
-                    };
-                    let (order, start) = make_training_order(&rows, cfg.threshold, total_bytes, 42);
-                    let selected_order = &order[start..];
-                    let budget = scan_budget(cfg.threshold, total_bytes).unwrap();
-                    let gathered = gather_sample(selected_rows(&rows, selected_order), budget);
-
-                    let in_place =
-                        discover_tokens(selected_rows(&rows, selected_order), &cfg, total_bytes);
-                    let copied = discover_tokens(gathered.rows(), &cfg, total_bytes);
-                    assert_eq!(in_place.dict.bytes(), copied.dict.bytes());
-                    assert_eq!(in_place.dict.offsets(), copied.dict.offsets());
-                }
+            for fraction in [0.15, 0.5, 1.0] {
+                let threshold = ThresholdSpec::Dynamic(DynamicThreshold {
+                    sample_fraction: fraction,
+                });
+                let (b1, r1) = make_training_blocks(&rows, threshold, total_bytes, 42);
+                let (b2, r2) = make_training_blocks(&rows, threshold, total_bytes, 42);
+                assert_eq!((b1.as_slice(), r1), (b2.as_slice(), r2));
+                let sampled: usize = block_rows_iter(&rows, &b1, r1).map(|r| r.len()).sum();
+                let budget = scan_budget(threshold, total_bytes).unwrap();
+                assert!(sampled >= budget);
             }
         }
     }
