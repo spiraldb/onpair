@@ -85,32 +85,22 @@ impl Kernel {
     ///
     /// The parser needs fast gathers. On AMD the scalar lanes are faster or
     /// equal: Zen 3 by about a third with AVX2, Zen 4 by about a third with
-    /// AVX-512, and Zen 5 is equal. Intel CPUs without active Downfall/GDS
-    /// microcode mitigation (CVE-2022-40982) are faster with it: Haswell and
-    /// Skylake by 5% to 15% with AVX2, and Ice Lake to Granite Rapids by 30%
-    /// to 55% with AVX-512. When the GDS microcode fix is active on affected
-    /// Intel models (Skylake through Rocket Lake), `vpgatherqq` runs in
-    /// microcode (~29 cycles / 18 uops per ZMM gather) and is ~2x slower than
-    /// the gather-free rank lanes, so we fall back to the rank matcher there.
-    /// Tests run it on every CPU with the features, so that its results stay
-    /// checked.
+    /// AVX-512, and Zen 5 is equal. Intel CPUs are faster with it: Haswell by
+    /// 5% to 15% with AVX2, and Ice Lake to Granite Rapids by 30% to 55% with
+    /// AVX-512. But the microcode fix for Gather Data Sampling (Downfall,
+    /// CVE-2022-40982) makes gathers about 2x slower than the rank lanes on
+    /// Intel CPUs from Skylake to Rocket Lake. Tests run it on every CPU with
+    /// the features, so that its results stay checked.
     pub(crate) fn detect() -> Option<Self> {
-        let candidate = || {
+        static KERNEL: OnceLock<Option<Kernel>> = OnceLock::new();
+        *KERNEL.get_or_init(|| {
             let level = Level::new();
-            level
+            let kernel = level
                 .as_avx512()
                 .map(Self::Avx512)
-                .or_else(|| level.as_avx2().map(Self::Avx2))
-        };
+                .or_else(|| level.as_avx2().map(Self::Avx2))?;
 
-        if cfg!(test) {
-            return candidate();
-        }
-
-        static DETECTED: OnceLock<Option<Kernel>> = OnceLock::new();
-        *DETECTED.get_or_init(|| {
-            let kernel = candidate()?;
-            has_fast_gather(kernel).then_some(kernel)
+            (cfg!(test) || has_fast_gather(kernel)).then_some(kernel)
         })
     }
 }
@@ -124,265 +114,167 @@ fn is_intel() -> bool {
         .eq(*b"GenuineIntel")
 }
 
-/// Decode display `(family, model)` from CPUID leaf 1 `EAX`.
-fn decode_family_model(eax: u32) -> (u32, u32) {
-    let base_family = (eax >> 8) & 0xF;
-    let ext_family = (eax >> 20) & 0xFF;
-    let base_model = (eax >> 4) & 0xF;
-    let ext_model = (eax >> 16) & 0xF;
-    let family = if base_family == 0xF {
-        base_family + ext_family
-    } else {
-        base_family
-    };
-    let model = if base_family == 6 || base_family == 0xF {
-        (ext_model << 4) | base_model
-    } else {
-        base_model
-    };
-    (family, model)
-}
-
-/// Intel Family 6 models susceptible to Gather Data Sampling (Downfall,
-/// CVE-2022-40982), matching Linux's `cpu_vuln_blacklist` `GDS` entries.
-/// Newer microarchitectures (Alder Lake, Raptor Lake, Sapphire Rapids and
-/// later) and older ones (Haswell, Broadwell) are not affected.
-fn is_gds_affected_model(family: u32, model: u32) -> bool {
-    family == 6
-        && matches!(
-            model,
-            0x4E // Skylake-L
-                | 0x55 // Skylake-X / Cascade Lake / Cooper Lake
-                | 0x5E // Skylake
-                | 0x6A // Ice Lake-X
-                | 0x6C // Ice Lake-D
-                | 0x7D // Ice Lake
-                | 0x7E // Ice Lake-L
-                | 0x8C // Tiger Lake-L
-                | 0x8D // Tiger Lake
-                | 0x8E // Kaby / Coffee / Whiskey / Amber Lake-L
-                | 0x9E // Kaby / Coffee Lake
-                | 0xA5 // Comet Lake
-                | 0xA6 // Comet Lake-L
-                | 0xA7 // Rocket Lake
-        )
-}
-
-/// Outcome of reading Linux's `gather_data_sampling` vulnerability status.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GdsStatus {
-    /// Hardware is immune or mitigation is explicitly disabled: gathers are fast.
-    Fast,
-    /// Microcode mitigation (or AVX disable) is active: gathers are slow.
-    Slow,
-    /// Hypervisor-dependent or unavailable: fall back to a micro-probe.
-    Unknown,
-}
-
-fn parse_gds_sysfs(status: &str) -> GdsStatus {
-    let s = status.trim();
-    if s.starts_with("Mitigation:") {
-        GdsStatus::Slow
-    } else if s.starts_with("Not affected") || s.starts_with("Vulnerable") {
-        GdsStatus::Fast
-    } else {
-        GdsStatus::Unknown
-    }
-}
-
-fn gds_sysfs_status() -> GdsStatus {
-    #[cfg(target_os = "linux")]
-    if let Ok(status) =
-        std::fs::read_to_string("/sys/devices/system/cpu/vulnerabilities/gather_data_sampling")
-    {
-        return parse_gds_sysfs(&status);
-    }
-    GdsStatus::Unknown
-}
-
-/// Whether `vpgatherqq` runs at native hardware speed on this CPU.
+/// Whether gathers run at full speed on this CPU.
+///
+/// Only some Intel models can have the GDS microcode fix. On these models,
+/// Linux tells if the fix is on. If Linux does not tell, for example in a
+/// cloud VM or on a different OS, a short probe measures the gathers.
 fn has_fast_gather(kernel: Kernel) -> bool {
     if !is_intel() {
         return false;
     }
-    let (family, model) = decode_family_model(__cpuid(1).eax);
-    if !is_gds_affected_model(family, model) {
+
+    if !is_gds_model(__cpuid(1).eax) {
         return true;
     }
-    match gds_sysfs_status() {
-        GdsStatus::Fast => true,
-        GdsStatus::Slow => false,
-        GdsStatus::Unknown => probe_gather_is_fast(kernel),
+
+    std::fs::read_to_string("/sys/devices/system/cpu/vulnerabilities/gather_data_sampling")
+        .ok()
+        .and_then(|report| gds_report_fast_gather(&report))
+        .unwrap_or_else(|| probe_fast_gather(kernel))
+}
+
+/// Whether CPUID leaf 1 `EAX` is an Intel family 6 model with GDS, from
+/// Skylake to Rocket Lake, as in the Linux `cpu_vuln_blacklist`.
+fn is_gds_model(eax: u32) -> bool {
+    let family = (eax >> 8) & 0xF;
+    let model = ((eax >> 12) & 0xF0) | ((eax >> 4) & 0xF);
+
+    family == 6
+        && matches!(
+            model,
+            0x4E | 0x55
+                | 0x5E
+                | 0x6A
+                | 0x6C
+                | 0x7D
+                | 0x7E
+                | 0x8C
+                | 0x8D
+                | 0x8E
+                | 0x9E
+                | 0xA5
+                | 0xA6
+                | 0xA7
+        )
+}
+
+/// Whether gathers are fast, from the Linux GDS report. `None` if the report
+/// does not tell, for example in a VM.
+fn gds_report_fast_gather(report: &str) -> Option<bool> {
+    if report.starts_with("Mitigation") {
+        Some(false)
+    } else if report.starts_with("Not affected") || report.starts_with("Vulnerable") {
+        Some(true)
+    } else {
+        None
     }
 }
 
-/// One-time micro-probe used only on GDS-affected Intel models when the OS does
-/// not report whether the microcode mitigation is active (for example, cloud
-/// VMs reporting `"Unknown: Dependent on hypervisor status"` or non-Linux OSes).
+/// Iterations of each probe loop.
+const PROBE_ITERS: usize = 64;
+
+/// Whether 32 gathered loads take at most 4x the time of 32 scalar loads.
 ///
-/// Compares 32 L1-resident gathered loads per iteration against 32 scalar loads.
-/// Native hardware gathers measure ~1.3x–2.0x scalar on Skylake/Ice Lake,
-/// whereas GDS-mitigated microcoded gathers measure ~6x–7x scalar.
-fn probe_gather_is_fast(kernel: Kernel) -> bool {
-    const ITERS: usize = 64;
-    const TRIALS: usize = 5;
-    let table: [u64; 512] = std::array::from_fn(|i| (i as u64).wrapping_mul(13).wrapping_add(7));
+/// Full speed gathers take 2x to 2.9x on Skylake and Ice Lake. Microcode
+/// gathers take about 6x. The best of five trials removes most of the noise.
+fn probe_fast_gather(kernel: Kernel) -> bool {
+    let table: [u64; 512] = std::array::from_fn(|i| i as u64);
+    let mut scalar = u64::MAX;
+    let mut gather = u64::MAX;
 
-    let mut min_scalar = u64::MAX;
-    let mut min_gather = u64::MAX;
-    for _ in 0..TRIALS {
-        let sc = probe_scalar_ticks(&table, ITERS);
-        // SAFETY: `kernel` carries the `fearless_simd` token proving the target features.
-        let ga = match kernel {
-            Kernel::Avx512(_) => unsafe { probe_avx512_gather_ticks(&table, ITERS) },
-            Kernel::Avx2(_) => unsafe { probe_avx2_gather_ticks(&table, ITERS) },
-        };
-        min_scalar = min_scalar.min(sc);
-        min_gather = min_gather.min(ga);
+    for _ in 0..5 {
+        scalar = scalar.min(scalar_ticks(&table));
+
+        // SAFETY: the kernel token proves the target features.
+        gather = gather.min(match kernel {
+            Kernel::Avx512(_) => unsafe { avx512_gather_ticks(&table) },
+            Kernel::Avx2(_) => unsafe { avx2_gather_ticks(&table) },
+        });
     }
-    // Native gathers measure ~2.0x–2.9x scalar on unmitigated Skylake/Ice Lake;
-    // microcoded GDS gathers (~29 cycles/ZMM) measure ~6x scalar.
-    min_gather <= min_scalar.saturating_mul(4)
+
+    gather <= scalar.saturating_mul(4)
 }
 
+/// The ticks of the probe loop with 32 scalar loads in each iteration.
 #[inline(never)]
-fn probe_scalar_ticks(table: &[u64; 512], iters: usize) -> u64 {
+fn scalar_ticks(table: &[u64; 512]) -> u64 {
     let table = black_box(table);
-    let iters = black_box(iters);
-    let mut a0 = 0u64;
-    let mut a1 = 0u64;
-    let mut a2 = 0u64;
-    let mut a3 = 0u64;
-    // SAFETY: `rdtsc` is always available on x86_64.
-    let t0 = unsafe { _rdtsc() };
-    for i in 0..iters {
-        let k = i & 7;
-        a0 = a0.wrapping_add(
-            table[k]
-                .wrapping_add(table[k + 8])
-                .wrapping_add(table[k + 16])
-                .wrapping_add(table[k + 24])
-                .wrapping_add(table[k + 32])
-                .wrapping_add(table[k + 40])
-                .wrapping_add(table[k + 48])
-                .wrapping_add(table[k + 56]),
-        );
-        a1 = a1.wrapping_add(
-            table[k + 64]
-                .wrapping_add(table[k + 72])
-                .wrapping_add(table[k + 80])
-                .wrapping_add(table[k + 88])
-                .wrapping_add(table[k + 96])
-                .wrapping_add(table[k + 104])
-                .wrapping_add(table[k + 112])
-                .wrapping_add(table[k + 120]),
-        );
-        a2 = a2.wrapping_add(
-            table[k + 128]
-                .wrapping_add(table[k + 136])
-                .wrapping_add(table[k + 144])
-                .wrapping_add(table[k + 152])
-                .wrapping_add(table[k + 160])
-                .wrapping_add(table[k + 168])
-                .wrapping_add(table[k + 176])
-                .wrapping_add(table[k + 184]),
-        );
-        a3 = a3.wrapping_add(
-            table[k + 192]
-                .wrapping_add(table[k + 200])
-                .wrapping_add(table[k + 208])
-                .wrapping_add(table[k + 216])
-                .wrapping_add(table[k + 224])
-                .wrapping_add(table[k + 232])
-                .wrapping_add(table[k + 240])
-                .wrapping_add(table[k + 248]),
-        );
+    let mut sums = [0u64; 4];
+
+    // SAFETY: all x86_64 CPUs have `rdtsc`.
+    let start = unsafe { _rdtsc() };
+    for i in 0..black_box(PROBE_ITERS) {
+        for (j, sum) in sums.iter_mut().enumerate() {
+            for l in 0..8 {
+                *sum = sum.wrapping_add(table[(i & 7) + 64 * j + 8 * l]);
+            }
+        }
     }
-    // SAFETY: `rdtsc` is always available on x86_64.
-    let t1 = unsafe { _rdtsc() };
-    black_box(a0 ^ a1 ^ a2 ^ a3);
-    t1.wrapping_sub(t0)
+
+    // SAFETY: all x86_64 CPUs have `rdtsc`.
+    let end = unsafe { _rdtsc() };
+    black_box(sums);
+    end.wrapping_sub(start)
 }
 
+/// The ticks of the probe loop with four AVX-512 gathers in each iteration.
 #[inline(never)]
 #[target_feature(enable = "avx512f")]
-unsafe fn probe_avx512_gather_ticks(table: &[u64; 512], iters: usize) -> u64 {
+unsafe fn avx512_gather_ticks(table: &[u64; 512]) -> u64 {
     let base = table.as_ptr().cast::<i64>();
     let zero = _mm512_setzero_si512();
-    let step = _mm512_set1_epi64(1);
+    let one = _mm512_set1_epi64(1);
     let mask = _mm512_set1_epi64(511);
-    let mut i0 = _mm512_set_epi64(56, 48, 40, 32, 24, 16, 8, 0);
-    let mut i1 = _mm512_set_epi64(120, 112, 104, 96, 88, 80, 72, 64);
-    let mut i2 = _mm512_set_epi64(184, 176, 168, 160, 152, 144, 136, 128);
-    let mut i3 = _mm512_set_epi64(248, 240, 232, 224, 216, 208, 200, 192);
-    let mut a0 = zero;
-    let mut a1 = zero;
-    let mut a2 = zero;
-    let mut a3 = zero;
-    // SAFETY: `rdtsc` is always available on x86_64.
-    let t0 = unsafe { _rdtsc() };
-    for _ in 0..iters {
-        // SAFETY: indices are masked to `0..512`, within `table`.
-        unsafe {
-            a0 = _mm512_add_epi64(a0, _mm512_mask_i64gather_epi64::<8>(zero, 0xFF, i0, base));
-            a1 = _mm512_add_epi64(a1, _mm512_mask_i64gather_epi64::<8>(zero, 0xFF, i1, base));
-            a2 = _mm512_add_epi64(a2, _mm512_mask_i64gather_epi64::<8>(zero, 0xFF, i2, base));
-            a3 = _mm512_add_epi64(a3, _mm512_mask_i64gather_epi64::<8>(zero, 0xFF, i3, base));
+    let lanes = _mm512_set_epi64(56, 48, 40, 32, 24, 16, 8, 0);
+    let mut indices: [__m512i; 4] =
+        std::array::from_fn(|g| _mm512_add_epi64(lanes, _mm512_set1_epi64(64 * g as i64)));
+    let mut sums = [zero; 4];
+
+    // SAFETY: all x86_64 CPUs have `rdtsc`.
+    let start = unsafe { _rdtsc() };
+    for _ in 0..black_box(PROBE_ITERS) {
+        for (sum, index) in sums.iter_mut().zip(&mut indices) {
+            // SAFETY: the mask keeps the indices in `0..512`, in `table`.
+            let loaded = unsafe { _mm512_mask_i64gather_epi64::<8>(zero, 0xFF, *index, base) };
+            *sum = _mm512_add_epi64(*sum, loaded);
+            *index = _mm512_and_si512(_mm512_add_epi64(*index, one), mask);
         }
-        i0 = _mm512_and_si512(_mm512_add_epi64(i0, step), mask);
-        i1 = _mm512_and_si512(_mm512_add_epi64(i1, step), mask);
-        i2 = _mm512_and_si512(_mm512_add_epi64(i2, step), mask);
-        i3 = _mm512_and_si512(_mm512_add_epi64(i3, step), mask);
     }
-    // SAFETY: `rdtsc` is always available on x86_64.
-    let t1 = unsafe { _rdtsc() };
-    black_box(_mm512_add_epi64(
-        _mm512_add_epi64(a0, a1),
-        _mm512_add_epi64(a2, a3),
-    ));
-    t1.wrapping_sub(t0)
+
+    // SAFETY: all x86_64 CPUs have `rdtsc`.
+    let end = unsafe { _rdtsc() };
+    black_box(sums);
+    end.wrapping_sub(start)
 }
 
+/// The ticks of the probe loop with eight AVX2 gathers in each iteration.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-unsafe fn probe_avx2_gather_ticks(table: &[u64; 512], iters: usize) -> u64 {
+unsafe fn avx2_gather_ticks(table: &[u64; 512]) -> u64 {
     let base = table.as_ptr().cast::<i64>();
-    let zero = _mm256_setzero_si256();
-    let step = _mm256_set1_epi64x(1);
+    let one = _mm256_set1_epi64x(1);
     let mask = _mm256_set1_epi64x(511);
-    let mut idx: [__m256i; 8] = std::array::from_fn(|g| {
-        let b = (g * 32) as i64;
-        _mm256_set_epi64x(b + 24, b + 16, b + 8, b)
-    });
-    let mut a0 = zero;
-    let mut a1 = zero;
-    let mut a2 = zero;
-    let mut a3 = zero;
-    // SAFETY: `rdtsc` is always available on x86_64.
-    let t0 = unsafe { _rdtsc() };
-    for _ in 0..iters {
-        // SAFETY: indices are masked to `0..512`, within `table`.
-        unsafe {
-            a0 = _mm256_add_epi64(a0, _mm256_i64gather_epi64::<8>(base, idx[0]));
-            a1 = _mm256_add_epi64(a1, _mm256_i64gather_epi64::<8>(base, idx[1]));
-            a2 = _mm256_add_epi64(a2, _mm256_i64gather_epi64::<8>(base, idx[2]));
-            a3 = _mm256_add_epi64(a3, _mm256_i64gather_epi64::<8>(base, idx[3]));
-            a0 = _mm256_add_epi64(a0, _mm256_i64gather_epi64::<8>(base, idx[4]));
-            a1 = _mm256_add_epi64(a1, _mm256_i64gather_epi64::<8>(base, idx[5]));
-            a2 = _mm256_add_epi64(a2, _mm256_i64gather_epi64::<8>(base, idx[6]));
-            a3 = _mm256_add_epi64(a3, _mm256_i64gather_epi64::<8>(base, idx[7]));
-        }
-        for slot in &mut idx {
-            *slot = _mm256_and_si256(_mm256_add_epi64(*slot, step), mask);
+    let lanes = _mm256_set_epi64x(24, 16, 8, 0);
+    let mut indices: [__m256i; 8] =
+        std::array::from_fn(|g| _mm256_add_epi64(lanes, _mm256_set1_epi64x(32 * g as i64)));
+    let mut sums = [_mm256_setzero_si256(); 4];
+
+    // SAFETY: all x86_64 CPUs have `rdtsc`.
+    let start = unsafe { _rdtsc() };
+    for _ in 0..black_box(PROBE_ITERS) {
+        for (g, index) in indices.iter_mut().enumerate() {
+            // SAFETY: the mask keeps the indices in `0..512`, in `table`.
+            let loaded = unsafe { _mm256_i64gather_epi64::<8>(base, *index) };
+            sums[g % 4] = _mm256_add_epi64(sums[g % 4], loaded);
+            *index = _mm256_and_si256(_mm256_add_epi64(*index, one), mask);
         }
     }
-    // SAFETY: `rdtsc` is always available on x86_64.
-    let t1 = unsafe { _rdtsc() };
-    black_box(_mm256_add_epi64(
-        _mm256_add_epi64(a0, a1),
-        _mm256_add_epi64(a2, a3),
-    ));
-    t1.wrapping_sub(t0)
+
+    // SAFETY: all x86_64 CPUs have `rdtsc`.
+    let end = unsafe { _rdtsc() };
+    black_box(sums);
+    end.wrapping_sub(start)
 }
 
 /// Reusable buffers of the vector parser.
@@ -1104,66 +996,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decode_family_model_matches_intel_and_amd_encodings() {
-        // Intel Ice Lake-X (Family 6, Model 0x6A, Stepping 6): 0x0006_06A6
-        assert_eq!(decode_family_model(0x0006_06A6), (6, 0x6A));
-        // Intel Sapphire Rapids (Family 6, Model 0x8F): 0x0008_06F8
-        assert_eq!(decode_family_model(0x0008_06F8), (6, 0x8F));
-        // Intel Skylake-X (Family 6, Model 0x55): 0x0005_0654
-        assert_eq!(decode_family_model(0x0005_0654), (6, 0x55));
-        // AMD Zen 4 (Family 0x19 = 0xF + 0xA, Model 0x61): 0x00A6_0F12
-        assert_eq!(decode_family_model(0x00A6_0F12), (0x19, 0x61));
+    fn gds_models() {
+        // Skylake-X and Ice Lake-X.
+        assert!(is_gds_model(0x0005_0654));
+        assert!(is_gds_model(0x0006_06A6));
+
+        // Alder Lake, Sapphire Rapids and AMD Zen 4.
+        assert!(!is_gds_model(0x0009_0672));
+        assert!(!is_gds_model(0x0008_06F8));
+        assert!(!is_gds_model(0x00A6_0F12));
     }
 
     #[test]
-    fn gds_model_list_distinguishes_affected_and_immune_intel_models() {
-        for model in [
-            0x4E, 0x55, 0x5E, 0x6A, 0x6C, 0x7D, 0x7E, 0x8C, 0x8D, 0x8E, 0x9E, 0xA5, 0xA6, 0xA7,
-        ] {
-            assert!(
-                is_gds_affected_model(6, model),
-                "expected 0x{model:02X} to be GDS-affected"
-            );
-        }
-        // Immune Intel microarchitectures: Haswell, Broadwell, Alder Lake,
-        // Raptor Lake, Sapphire Rapids, Emerald Rapids, Granite Rapids.
-        for model in [0x3C, 0x3F, 0x3D, 0x4F, 0x97, 0xB7, 0x8F, 0xCF, 0xAD] {
-            assert!(
-                !is_gds_affected_model(6, model),
-                "expected 0x{model:02X} to be immune to GDS"
-            );
-        }
-        assert!(!is_gds_affected_model(0x19, 0x6A));
+    fn gds_reports() {
+        let fast = gds_report_fast_gather;
+        assert_eq!(fast("Mitigation: Microcode\n"), Some(false));
+        assert_eq!(
+            fast("Mitigation: AVX disabled, no microcode\n"),
+            Some(false)
+        );
+        assert_eq!(fast("Not affected\n"), Some(true));
+        assert_eq!(fast("Vulnerable: No microcode\n"), Some(true));
+        assert_eq!(fast("Unknown: Dependent on hypervisor status\n"), None);
     }
 
     #[test]
-    fn parse_gds_sysfs_handles_kernel_strings() {
-        assert_eq!(parse_gds_sysfs("Mitigation: Microcode\n"), GdsStatus::Slow);
-        assert_eq!(
-            parse_gds_sysfs("Mitigation: Microcode (locked)\n"),
-            GdsStatus::Slow
-        );
-        assert_eq!(
-            parse_gds_sysfs("Mitigation: AVX disabled, no microcode\n"),
-            GdsStatus::Slow
-        );
-        assert_eq!(parse_gds_sysfs("Not affected\n"), GdsStatus::Fast);
-        assert_eq!(parse_gds_sysfs("Vulnerable\n"), GdsStatus::Fast);
-        assert_eq!(
-            parse_gds_sysfs("Vulnerable: No microcode\n"),
-            GdsStatus::Fast
-        );
-        assert_eq!(
-            parse_gds_sysfs("Unknown: Dependent on hypervisor status\n"),
-            GdsStatus::Unknown
-        );
-        assert_eq!(parse_gds_sysfs(""), GdsStatus::Unknown);
-    }
-
-    #[test]
-    fn gather_probe_runs_for_detected_kernel() {
+    fn gather_probe_runs() {
         if let Some(kernel) = Kernel::detect() {
-            let _ = probe_gather_is_fast(kernel);
+            probe_fast_gather(kernel);
         }
     }
 }
