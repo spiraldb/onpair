@@ -956,4 +956,38 @@ mod tests {
         );
         assert_eq!((codes, row_offsets), (expected_codes, expected_offsets));
     }
+
+    #[test]
+    fn lanes_handle_skewed_straggler_rows() {
+        let train = user_strings(200);
+        // Many short rows plus a few long rows and one solo giant row so the
+        // vector parser crosses `MIN_ACTIVE_LANES` into both the multi-lane
+        // and single-lane straggler loops, with empty rows interspersed.
+        let mut rows: Vec<Vec<u8>> = (0..40)
+            .map(|i| {
+                if i % 7 == 0 {
+                    Vec::new()
+                } else {
+                    format!("user_{i}_short").into_bytes()
+                }
+            })
+            .collect();
+        rows[5] = b"the quick brown fox jumps over the lazy dog ".repeat(80);
+        rows[19] = b"alpha beta gamma delta epsilon ".repeat(40);
+        rows[31] = b"0123456789abcdef ".repeat(250);
+        check(&train, &rows);
+
+        // Fewer than `MIN_ACTIVE_LANES` rows (skips the 32-lane vector loop
+        // completely and exercises the straggler handoff directly).
+        let few = vec![
+            b"first short".to_vec(),
+            Vec::new(),
+            b"the quick brown fox ".repeat(40),
+            b"last".to_vec(),
+        ];
+        check(&train, &few);
+
+        // Single long row (goes straight to the 1-lane straggler loop).
+        check(&train, &[b"single giant row ".repeat(100)]);
+    }
 }
