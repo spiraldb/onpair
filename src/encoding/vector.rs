@@ -60,6 +60,14 @@ const WIDTH_AVX2: usize = 4;
 /// AVX2 vectors that advance together.
 const GROUPS_AVX2: usize = LANES / WIDTH_AVX2;
 
+/// Minimum active vector lanes required to stay in the 32-lane gather loop.
+/// Below this, too many gather slots sit idle and handing the remaining lanes
+/// off to the 6-lane rank matcher avoids straggler stalls on skewed row sizes.
+const MIN_ACTIVE_LANES: u32 = 16;
+
+/// Straggler lanes advanced together in the rank handoff loop.
+const STRAGGLER_LANES: usize = 6;
+
 /// A vector parser kernel, with the token that proves its target features.
 #[derive(Clone, Copy)]
 pub(crate) enum Kernel {
@@ -149,7 +157,13 @@ pub(crate) unsafe fn parse_batch<I: OffsetLike, O: Offset>(
     let mut bounds = [0usize; LANES + 1];
     for (j, bound) in bounds.iter_mut().enumerate().skip(1) {
         let target = first + total * j / LANES;
-        *bound = offsets.partition_point(|o| o.to_usize() < target).min(n);
+        let after = offsets.partition_point(|o| o.to_usize() < target).min(n);
+        let before = after.saturating_sub(1);
+        *bound = if target - offsets[before].to_usize() < offsets[after].to_usize() - target {
+            before
+        } else {
+            after
+        };
     }
     bounds[LANES] = n;
 
@@ -184,12 +198,21 @@ pub(crate) unsafe fn parse_batch<I: OffsetLike, O: Offset>(
     // Rows that start empty end before the first step.
     finish_rows(&mut lanes, offsets, &mut buffers.row_ends, u32::MAX);
 
-    // SAFETY: the caller guarantees the readable bytes. The AVX-512 token is
-    // the Ice Lake level, which includes BW, CD, VPOPCNTDQ and POPCNT; the
-    // AVX2 token includes POPCNT.
-    match kernel {
-        Kernel::Avx512(_) => unsafe { run(matcher.flat(), bytes, offsets, buffers, &mut lanes) },
-        Kernel::Avx2(_) => unsafe { run_avx2(matcher.flat(), bytes, offsets, buffers, &mut lanes) },
+    if lanes.active.count_ones() >= MIN_ACTIVE_LANES {
+        // SAFETY: the caller guarantees the readable bytes. The AVX-512 token is
+        // the Ice Lake level, which includes BW, CD, VPOPCNTDQ and POPCNT; the
+        // AVX2 token includes POPCNT.
+        match kernel {
+            Kernel::Avx512(_) => unsafe {
+                run(matcher.flat(), bytes, offsets, buffers, &mut lanes)
+            },
+            Kernel::Avx2(_) => unsafe {
+                run_avx2(matcher.flat(), bytes, offsets, buffers, &mut lanes)
+            },
+        }
+    }
+    if lanes.active != 0 {
+        finish_stragglers(kernel, matcher, bytes, offsets, buffers, &mut lanes);
     }
 
     let total_codes: u64 = lanes.count.iter().sum();
@@ -268,7 +291,7 @@ unsafe fn run<I: OffsetLike>(
     let mut base = [zero; GROUPS];
     let mut size = [zero; GROUPS];
 
-    while lanes.active != 0 {
+    while lanes.active.count_ones() >= MIN_ACTIVE_LANES {
         let active: [__mmask8; GROUPS] =
             std::array::from_fn(|g| (lanes.active >> (g * WIDTH)) as __mmask8);
 
@@ -513,7 +536,7 @@ unsafe fn run_avx2<I: OffsetLike>(
     let mut size = [zero; GROUPS_AVX2];
     let mut codes = [0u64; LANES];
 
-    while lanes.active != 0 {
+    while lanes.active.count_ones() >= MIN_ACTIVE_LANES {
         let active: [__m256i; GROUPS_AVX2] = std::array::from_fn(|g| active_avx2(lanes.active, g));
 
         // Window keys and their 2-byte prefix ranges. An inactive lane
@@ -652,5 +675,151 @@ unsafe fn run_avx2<I: OffsetLike>(
                 count[g],
             );
         }
+    }
+}
+
+/// Finish the remaining active straggler lanes once occupancy drops below
+/// [`MIN_ACTIVE_LANES`], using the narrower rank matcher so long rows do not
+/// stall 32 wide gather lanes.
+fn finish_stragglers<I: OffsetLike>(
+    kernel: Kernel,
+    matcher: &DictionaryMatcher,
+    bytes: &[u8],
+    offsets: &[I],
+    buffers: &mut VectorBuffers,
+    lanes: &mut Lanes,
+) {
+    use fearless_simd::Simd;
+
+    match kernel {
+        Kernel::Avx512(avx512) => avx512.vectorize(
+            #[inline(always)]
+            || {
+                finish_stragglers_with(
+                    #[inline(always)]
+                    |at, win| matcher.find_all_rank(avx512, bytes, at, win),
+                    #[inline(always)]
+                    |at, win| matcher.find_all_rank(avx512, bytes, at, win),
+                    offsets,
+                    buffers,
+                    lanes,
+                );
+            },
+        ),
+        Kernel::Avx2(avx2) => avx2.vectorize(
+            #[inline(always)]
+            || {
+                finish_stragglers_with(
+                    #[inline(always)]
+                    |at, win| matcher.find_all_rank_avx2(avx2, bytes, at, win),
+                    #[inline(always)]
+                    |at, win| matcher.find_all_rank_avx2(avx2, bytes, at, win),
+                    offsets,
+                    buffers,
+                    lanes,
+                );
+            },
+        ),
+    }
+}
+
+#[inline(always)]
+fn finish_stragglers_with<I: OffsetLike>(
+    find6: impl Fn(
+        &[usize; STRAGGLER_LANES],
+        &[usize; STRAGGLER_LANES],
+    ) -> [(Token, usize); STRAGGLER_LANES],
+    find1: impl Fn(&[usize; 1], &[usize; 1]) -> [(Token, usize); 1],
+    offsets: &[I],
+    buffers: &mut VectorBuffers,
+    lanes: &mut Lanes,
+) {
+    let mut pending = [0usize; LANES];
+    let mut pending_len = 0usize;
+    let mut mask = lanes.active;
+    while mask != 0 {
+        let j = mask.trailing_zeros() as usize;
+        pending[pending_len] = j;
+        pending_len += 1;
+        mask &= mask - 1;
+    }
+
+    let mut k = pending_len.min(STRAGGLER_LANES);
+    let mut live = [0usize; STRAGGLER_LANES];
+    live[..k].copy_from_slice(&pending[..k]);
+    let mut next_pending = k;
+
+    while k >= 2 {
+        let mut at = [0usize; STRAGGLER_LANES];
+        let mut win = [1usize; STRAGGLER_LANES];
+        for i in 0..k {
+            let j = live[i];
+            at[i] = lanes.at[j] as usize;
+            win[i] = (lanes.row_end[j] - lanes.at[j]).min(MAX_TOKEN_SIZE as u64) as usize;
+        }
+        for i in k..STRAGGLER_LANES {
+            at[i] = at[0];
+            win[i] = win[0];
+        }
+
+        let found = find6(&at, &win);
+        for i in (0..k).rev() {
+            let j = live[i];
+            let (token, len) = found[i];
+            let c = lanes.count[j] as usize;
+            buffers.codes[lanes.region[j] as usize + c] = token;
+            lanes.count[j] = (c + 1) as u64;
+            lanes.at[j] += len as u64;
+            if lanes.at[j] == lanes.row_end[j] {
+                while lanes.row[j] < lanes.last_row[j] && lanes.at[j] == lanes.row_end[j] {
+                    buffers.row_ends[lanes.row[j]] = lanes.count[j] as usize;
+                    lanes.row[j] += 1;
+                    if lanes.row[j] < lanes.last_row[j] {
+                        lanes.row_end[j] = offsets[lanes.row[j] + 1].to_usize() as u64;
+                    }
+                }
+                if lanes.row[j] == lanes.last_row[j] {
+                    lanes.active &= !(1 << j);
+                    if next_pending < pending_len {
+                        live[i] = pending[next_pending];
+                        next_pending += 1;
+                    } else {
+                        k -= 1;
+                        live[i] = live[k];
+                    }
+                }
+            }
+        }
+    }
+
+    if k == 1 {
+        let j = live[0];
+        let region = lanes.region[j] as usize;
+        let mut at = lanes.at[j] as usize;
+        let mut row_end = lanes.row_end[j] as usize;
+        let mut count = lanes.count[j] as usize;
+        let mut row = lanes.row[j];
+        let last_row = lanes.last_row[j];
+        while row < last_row {
+            let win = (row_end - at).min(MAX_TOKEN_SIZE);
+            let (token, len) = find1(&[at], &[win])[0];
+            buffers.codes[region + count] = token;
+            count += 1;
+            at += len;
+            if at == row_end {
+                while row < last_row && at == row_end {
+                    buffers.row_ends[row] = count;
+                    row += 1;
+                    if row < last_row {
+                        row_end = offsets[row + 1].to_usize();
+                    }
+                }
+            }
+        }
+        lanes.at[j] = at as u64;
+        lanes.row_end[j] = row_end as u64;
+        lanes.count[j] = count as u64;
+        lanes.row[j] = row;
+        lanes.active &= !(1 << j);
     }
 }
