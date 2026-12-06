@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased](https://github.com/spiraldb/onpair/compare/v0.4.1...HEAD)
 
+### Added
+
+- Add `Threshold::with_sample_cap` and `Threshold::sample_cap`, which cap the
+  training sample at a number of bytes per dictionary token. Lower values train
+  faster on large inputs and give up some ratio; `u32::MAX` disables the cap.
+
+### Changed
+
+- `DEFAULT_CONFIG` caps its 15 % sample at 4 KiB per dictionary token. This
+  binds only above about 107 MiB at 12 bits and 1.7 GiB at 16 bits, where it
+  trains faster and keeps about the ratio of the uncapped sample. Smaller
+  inputs, and thresholds built with `Threshold::new`, train exactly as before.
+
 ## [0.4.1](https://github.com/spiraldb/onpair/compare/v0.4.0...v0.4.1) - 2026-11-16
 
 ### Added
