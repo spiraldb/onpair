@@ -40,25 +40,56 @@ impl TryFrom<u8> for MaxDictBits {
     }
 }
 
-/// Dynamic-threshold sample fraction. Validated to `(0.0, 1.0]` at
-/// construction, so a [`Threshold`] always holds an in-range value.
+/// Dynamic-threshold training sample: a fraction of the input, optionally
+/// capped per dictionary token. The fraction is validated to `(0.0, 1.0]` at
+/// construction.
+///
+/// Training samples `min(fraction * input_bytes, sample_cap * 2^max_dict_bits)`
+/// bytes. The sample a dictionary needs grows with the number of tokens it
+/// holds, not with the input, so the cap only binds on large inputs; see
+/// [`Threshold::with_sample_cap`].
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct Threshold(f64);
+pub struct Threshold {
+    fraction: f64,
+    sample_cap: u32,
+}
 
 impl Threshold {
-    /// Construct a [`Threshold`], returning [`Error::InvalidArg`] unless `value`
-    /// is in `(0.0, 1.0]`.
+    /// Construct a [`Threshold`] that samples `value` of the input, with no
+    /// cap, returning [`Error::InvalidArg`] unless `value` is in `(0.0, 1.0]`.
     pub const fn new(value: f64) -> Result<Self, Error> {
         if value > 0.0 && value <= 1.0 {
-            Ok(Self(value))
+            Ok(Self {
+                fraction: value,
+                sample_cap: u32::MAX,
+            })
         } else {
             Err(Error::InvalidArg)
         }
     }
 
+    /// Cap the sample at `bytes_per_token` bytes per dictionary token. 4 KiB
+    /// (the [`DEFAULT_CONFIG`] value: 16 MiB at 12 bits, 256 MiB at 16 bits)
+    /// keeps about the ratio of the uncapped sample and trains faster on large
+    /// inputs; lower values train faster still and give up some ratio.
+    /// `u32::MAX` disables the cap; `0` samples nothing. On inputs where the
+    /// fraction is already below the cap, every value trains the same
+    /// dictionary.
+    pub const fn with_sample_cap(self, bytes_per_token: u32) -> Self {
+        Self {
+            sample_cap: bytes_per_token,
+            ..self
+        }
+    }
+
     /// The validated sample fraction, in `(0.0, 1.0]`.
     pub const fn value(self) -> f64 {
-        self.0
+        self.fraction
+    }
+
+    /// The sample cap, in bytes per dictionary token; `u32::MAX` means no cap.
+    pub const fn sample_cap(self) -> u32 {
+        self.sample_cap
     }
 }
 
@@ -75,21 +106,23 @@ impl TryFrom<f64> for Threshold {
 pub struct Config {
     /// Dictionary-size budget; see [`MaxDictBits`].
     pub max_dict_bits: MaxDictBits,
-    /// Dynamic-threshold sample fraction; see [`Threshold`].
+    /// Dynamic-threshold sample: fraction of the input and per-token cap; see
+    /// [`Threshold`].
     pub threshold: Threshold,
     /// RNG seed for sampling; `None` means non-deterministic.
     pub seed: Option<u64>,
 }
 
 /// Reasonable starting point: dictionary capped at 4 096 tokens, dynamic
-/// threshold sampling 15 %, and deterministic sampling with a fixed seed.
+/// threshold sampling 15 % of the input up to 4 KiB per dictionary token, and
+/// deterministic sampling with a fixed seed.
 pub const DEFAULT_CONFIG: Config = Config {
     max_dict_bits: match MaxDictBits::new(12) {
         Ok(b) => b,
         Err(_) => unreachable!(),
     },
     threshold: match Threshold::new(0.15) {
-        Ok(t) => t,
+        Ok(t) => t.with_sample_cap(4096),
         Err(_) => unreachable!(),
     },
     seed: Some(42),
@@ -136,12 +169,15 @@ pub(crate) struct FixedThreshold {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct DynamicThreshold {
     pub(crate) sample_fraction: f64,
+    /// At most this many sampled bytes per dictionary token.
+    pub(crate) sample_cap: usize,
 }
 
 impl Default for DynamicThreshold {
     fn default() -> Self {
         Self {
             sample_fraction: 0.15,
+            sample_cap: 4096,
         }
     }
 }
@@ -182,6 +218,7 @@ impl From<Config> for TrainingConfig {
             max_dict_bits: c.max_dict_bits.value(),
             threshold: ThresholdSpec::Dynamic(DynamicThreshold {
                 sample_fraction: c.threshold.value(),
+                sample_cap: c.threshold.sample_cap() as usize,
             }),
             seed: c.seed,
         }
@@ -196,5 +233,22 @@ mod tests {
     fn default_config_uses_a_deterministic_seed() {
         assert!(DEFAULT_CONFIG.seed.is_some());
         assert!(Config::default().seed.is_some());
+    }
+
+    #[test]
+    fn threshold_sample_cap_reaches_training() {
+        assert_eq!(DEFAULT_CONFIG.threshold.sample_cap(), 4096);
+        let threshold = Threshold::new(0.15).unwrap();
+        assert_eq!(threshold.sample_cap(), u32::MAX);
+        let threshold = threshold.with_sample_cap(2048);
+        assert_eq!((threshold.value(), threshold.sample_cap()), (0.15, 2048));
+        let cfg = Config {
+            threshold,
+            ..DEFAULT_CONFIG
+        };
+        let ThresholdSpec::Dynamic(dt) = TrainingConfig::from(cfg).threshold else {
+            panic!("the public config always trains with a dynamic threshold");
+        };
+        assert_eq!((dt.sample_fraction, dt.sample_cap), (0.15, 2048));
     }
 }
