@@ -37,7 +37,6 @@ use_debug = { level = "deny" }
 [dependencies]
 hashbrown = "0.17.0"
 memchr = "2.4.0"
-rand = "0.10.3"
 
 # Used only by the x86-64 kernels.
 [target.'cfg(target_arch = "x86_64")'.dependencies]
@@ -50,6 +49,7 @@ rstest = "0.29.0"
 arrow-array = "59.1"
 arrow-schema = "59.1"
 parquet = "59.1"
+rand = "0.10.3"
 tpchgen = "4.0.0"
 tpchgen-arrow = { version = "4.0.0", default-features = false, features = ["arrow_59"] }
 
