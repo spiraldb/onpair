@@ -12,9 +12,6 @@
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
 
-use rand::SeedableRng;
-use rand::seq::SliceRandom;
-
 use crate::core::dictionary::{CompactDictionary, Dictionary, pad_raw};
 use crate::core::types::MAX_TOKEN_SIZE;
 use crate::encoding::config::{ThresholdSpec, TrainingConfig};
@@ -212,53 +209,93 @@ fn cap_sample(cfg: &TrainingConfig, total_bytes: usize) -> TrainingConfig {
     cfg
 }
 
-/// Build the randomized row order consumed by training and return the first
-/// selected position. Dynamic training only partially shuffles the row ids: the
-/// selected, randomly permuted rows occupy `order[selected_start..]` and are the
-/// only rows the byte-budgeted scan consumes. If unusually skewed row lengths
-/// leave that selection short of the byte budget, retry with a larger partial
-/// sample instead of falling through into the unshuffled remainder.
-fn make_training_order<R: Rows + ?Sized>(
+/// SplitMix64 (Steele, Lea and Flood, 2014): a small, fast, non-cryptographic
+/// generator. Sampling needs evenly spread picks, not unpredictable ones, and a
+/// generator defined here gives the same sample for a seed in every build and on
+/// every platform.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// A value in `0..bound` (multiply-shift: the bias is below `bound / 2^64`).
+    #[inline]
+    fn below(&mut self, bound: usize) -> usize {
+        ((u128::from(self.next_u64()) * bound as u128) >> 64) as usize
+    }
+}
+
+/// Fisher–Yates shuffle.
+fn shuffle(ids: &mut [u32], rng: &mut SplitMix64) {
+    for i in (1..ids.len()).rev() {
+        ids.swap(i, rng.below(i + 1));
+    }
+}
+
+/// A seed for unseeded training, from the OS-seeded keys of std's `RandomState`.
+fn random_seed() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    RandomState::new().hash_one(())
+}
+
+/// The rows the training scan reads, in scan order.
+///
+/// A dynamic threshold draws a stratified sample: the rows are split into `k`
+/// equal slices and one random row is taken from each, with `k` sized for about
+/// 10 % more bytes than the scan budget. The picks are then shuffled, so a scan
+/// that stops early still sees rows from the whole column. This takes O(k) time
+/// and memory, not O(rows). If skewed row lengths leave the picks short of the
+/// budget, `k` doubles and the sample is drawn again. `k` reaches the row count
+/// only when the sample needs about every row.
+///
+/// A fixed threshold scans every row, so its order holds every row id, shuffled.
+fn training_order<R: Rows + ?Sized>(
     rows: &R,
     threshold: ThresholdSpec,
     total_bytes: usize,
     seed: u64,
-) -> (Vec<u32>, usize) {
+) -> Vec<u32> {
     let n = rows.num_rows();
-    let scan_budget = scan_budget(threshold, total_bytes);
-    let mut shuffle_k = match threshold {
-        ThresholdSpec::Dynamic(dt) => {
-            (((dt.sample_fraction * 2.0).min(1.0) * n as f64) as usize + 1024).min(n)
-        }
-        ThresholdSpec::Fixed(_) => n,
+    assert!(u32::try_from(n).is_ok(), "more than u32::MAX rows");
+    let Some(budget) = scan_budget(threshold, total_bytes) else {
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        shuffle(&mut order, &mut SplitMix64(seed));
+        return order;
     };
 
+    let expected_rows = budget as f64 * 1.1 * n as f64 / total_bytes.max(1) as f64;
+    let mut k = (expected_rows.ceil() as usize + 64).min(n);
     loop {
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        {
-            // `partial_shuffle` returns the selected, randomly permuted slice
-            // first. rand stores that slice in the final `shuffle_k` positions.
-            let (selected, _) = order.partial_shuffle(&mut rng, shuffle_k);
-            debug_assert_eq!(selected.len(), shuffle_k);
-        }
-        let selected_start = n - shuffle_k;
-
-        let Some(scan_budget) = scan_budget else {
-            return (order, selected_start);
+        let mut rng = SplitMix64(seed);
+        let mut order: Vec<u32> = if k == n {
+            (0..n as u32).collect()
+        } else {
+            // Slice `j` is rows `j * n / k .. (j + 1) * n / k`, never empty as `k < n`.
+            let slice_start = |j: usize| (j as u64 * n as u64 / k as u64) as usize;
+            (0..k)
+                .map(|j| {
+                    let start = slice_start(j);
+                    (start + rng.below(slice_start(j + 1) - start)) as u32
+                })
+                .collect()
         };
-        let selected_bytes = order[selected_start..]
-            .iter()
-            .map(|&idx| rows.row(idx as usize).len())
-            .sum::<usize>();
-        if selected_bytes > scan_budget || shuffle_k == n {
-            return (order, selected_start);
-        }
+        shuffle(&mut order, &mut rng);
 
-        // Rare guard for highly skewed row sizes. Normal dynamic training
-        // selects roughly twice the expected row count and returns on the first
-        // pass, retaining O(shuffle_k) random-swap work.
-        shuffle_k = shuffle_k.saturating_mul(2).min(n);
+        if k == n {
+            return order;
+        }
+        let sampled_bytes: usize = order.iter().map(|&i| rows.row(i as usize).len()).sum();
+        if sampled_bytes > budget {
+            return order;
+        }
+        k = k.saturating_mul(2).min(n);
     }
 }
 
@@ -310,20 +347,16 @@ fn gather_sample<'a>(
 pub(crate) fn train<R: Rows + ?Sized>(rows: &R, cfg: &TrainingConfig) -> TrainResult {
     let total_bytes = rows.total_bytes();
     let cfg = &cap_sample(cfg, total_bytes);
-    let seed = cfg.seed.unwrap_or_else(|| {
-        use rand::RngExt;
-        rand::rng().random()
-    });
-    let (order, selected_start) = make_training_order(rows, cfg.threshold, total_bytes, seed);
-    let selected_order = &order[selected_start..];
+    let seed = cfg.seed.unwrap_or_else(random_seed);
+    let order = training_order(rows, cfg.threshold, total_bytes, seed);
 
     if let Some(budget) =
         scan_budget(cfg.threshold, total_bytes).filter(|&budget| budget <= total_bytes / 2)
     {
-        let sample = gather_sample(selected_rows(rows, selected_order), budget);
+        let sample = gather_sample(selected_rows(rows, &order), budget);
         discover_tokens(sample.rows(), cfg, total_bytes)
     } else {
-        discover_tokens(selected_rows(rows, selected_order), cfg, total_bytes)
+        discover_tokens(selected_rows(rows, &order), cfg, total_bytes)
     }
 }
 
@@ -725,7 +758,8 @@ pub(crate) mod tests {
 
     #[test]
     fn sort_tokens_matches_slice_order_on_random_dictionaries() {
-        use rand::RngExt;
+        use rand::seq::SliceRandom;
+        use rand::{RngExt, SeedableRng};
         // Few distinct bytes, so prefixes, zero runs and ties are common.
         const ALPHABET: [u8; 5] = [0x00, 0x01, 0x7F, 0xFE, 0xFF];
         let mut rng = rand::rngs::StdRng::seed_from_u64(7);
@@ -876,13 +910,11 @@ pub(crate) mod tests {
                         }),
                         seed: Some(42),
                     };
-                    let (order, start) = make_training_order(&rows, cfg.threshold, total_bytes, 42);
-                    let selected_order = &order[start..];
+                    let order = training_order(&rows, cfg.threshold, total_bytes, 42);
                     let budget = scan_budget(cfg.threshold, total_bytes).unwrap();
-                    let gathered = gather_sample(selected_rows(&rows, selected_order), budget);
+                    let gathered = gather_sample(selected_rows(&rows, &order), budget);
 
-                    let in_place =
-                        discover_tokens(selected_rows(&rows, selected_order), &cfg, total_bytes);
+                    let in_place = discover_tokens(selected_rows(&rows, &order), &cfg, total_bytes);
                     let copied = discover_tokens(gathered.rows(), &cfg, total_bytes);
                     assert_eq!(in_place.dict.bytes(), copied.dict.bytes());
                     assert_eq!(in_place.dict.offsets(), copied.dict.offsets());
