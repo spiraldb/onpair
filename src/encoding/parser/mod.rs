@@ -10,10 +10,15 @@ use crate::core::dictionary::{CompactDictionary, Dictionary};
 use crate::core::offset::Offset;
 use crate::core::types::Token;
 use crate::encoding::config::{Config, Error};
-use crate::encoding::lanes::{self, LaneBuffers};
 use crate::encoding::lpm::StaticLpm;
-use crate::encoding::rows::{ArrowRows, Rows};
+use crate::encoding::rows::{ArrowRows, Rows, validate_offsets};
 use crate::encoding::trainer::{TrainingConfig, train};
+
+mod lanes;
+#[cfg(target_arch = "x86_64")]
+mod vector;
+
+use lanes::LaneBuffers;
 
 /// A trained encoder. Holds the [`CompactDictionary`] (cloned into each
 /// [`Column`] so columns are self-contained) and a crate-private, encode-side
@@ -132,21 +137,24 @@ impl Parser {
     }
 }
 
-/// Validate the `(bytes, offsets)` Arrow pair: `offsets` must be non-empty and
-/// monotonic non-decreasing (the Arrow contract, debug-asserted), and its last
-/// (maximum) offset must fit and be `<= bytes.len()`. `O(1)` in release.
-pub(crate) fn validate_offsets<O: Offset>(bytes: &[u8], offsets: &[O]) -> Result<(), Error> {
-    debug_assert!(
-        offsets
-            .windows(2)
-            .all(|w| w[0].to_usize() <= w[1].to_usize()),
-        "offsets must be monotonic non-decreasing",
-    );
-    let last = offsets.last().ok_or(Error::InvalidArg)?;
-    if last.to_usize() > bytes.len() {
-        return Err(Error::InvalidArg);
+/// Row offsets of a batch: the caller's Arrow offsets, or `usize` offsets
+/// into a batch copy.
+pub(crate) trait OffsetLike: Copy {
+    fn to_usize(self) -> usize;
+}
+
+impl<T: Offset> OffsetLike for T {
+    #[inline]
+    fn to_usize(self) -> usize {
+        Offset::to_usize(self)
     }
-    Ok(())
+}
+
+impl OffsetLike for usize {
+    #[inline]
+    fn to_usize(self) -> usize {
+        self
+    }
 }
 
 #[cfg(test)]
@@ -321,13 +329,6 @@ mod tests {
             assert_eq!(a.codes, b.codes, "bits={bits}");
             assert_eq!(a.row_offsets, b.row_offsets, "bits={bits}");
         }
-    }
-
-    #[test]
-    fn validate_offsets_rejects_empty_and_overflow() {
-        assert_eq!(validate_offsets::<u32>(b"abc", &[]), Err(Error::InvalidArg));
-        assert_eq!(validate_offsets(b"abc", &[0u32, 4]), Err(Error::InvalidArg));
-        assert_eq!(validate_offsets(b"abc", &[0u32, 3]), Ok(()));
     }
 
     #[test]

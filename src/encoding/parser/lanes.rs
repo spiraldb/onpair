@@ -17,12 +17,13 @@ use std::hint::select_unpredictable;
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::Level;
 
+use super::OffsetLike;
+#[cfg(target_arch = "x86_64")]
+use super::vector;
 use crate::core::offset::Offset;
 use crate::core::types::{MAX_TOKEN_SIZE, Token};
 use crate::encoding::lpm::StaticLpm;
 use crate::encoding::rows::Rows;
-#[cfg(target_arch = "x86_64")]
-use crate::encoding::vector;
 
 /// Number of lanes that advance together. Measured best: 4 on x86-64 (Sapphire
 /// Rapids, Zen 4, Zen 5), 6 on Apple Silicon, 5 on Graviton4 (6 is within 3%).
@@ -80,7 +81,7 @@ pub(crate) struct LaneBuffers {
     offsets: Vec<usize>,
     /// Buffers of the vector parser.
     #[cfg(target_arch = "x86_64")]
-    vector: crate::encoding::vector::VectorBuffers,
+    vector: super::vector::VectorBuffers,
 }
 
 /// Encode the rows of an Arrow pair: row `i` is
@@ -623,25 +624,6 @@ fn parse_batch_with<I: OffsetLike, O: Offset, const ROWS: bool, const K: usize>(
     }
 }
 
-/// Row offsets of a batch: the caller's Arrow offsets, or `usize` offsets
-/// into a batch copy.
-pub(crate) trait OffsetLike: Copy {
-    fn to_usize(self) -> usize;
-}
-
-impl<T: Offset> OffsetLike for T {
-    #[inline]
-    fn to_usize(self) -> usize {
-        Offset::to_usize(self)
-    }
-}
-
-impl OffsetLike for usize {
-    #[inline]
-    fn to_usize(self) -> usize {
-        self
-    }
-}
 #[cfg(test)]
 mod tests {
     use hegel::TestCase;

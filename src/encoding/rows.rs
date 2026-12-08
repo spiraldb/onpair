@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use crate::core::offset::Offset;
+use crate::encoding::config::Error;
 
 /// A random-access sequence of byte rows used for training and encoding.
 pub trait Rows {
@@ -83,6 +84,23 @@ impl<R: Rows + ?Sized> Rows for &R {
     }
 }
 
+/// Validate the `(bytes, offsets)` Arrow pair: `offsets` must be non-empty and
+/// monotonic non-decreasing (the Arrow contract, debug-asserted), and its last
+/// (maximum) offset must fit and be `<= bytes.len()`. `O(1)` in release.
+pub(crate) fn validate_offsets<O: Offset>(bytes: &[u8], offsets: &[O]) -> Result<(), Error> {
+    debug_assert!(
+        offsets
+            .windows(2)
+            .all(|w| w[0].to_usize() <= w[1].to_usize()),
+        "offsets must be monotonic non-decreasing",
+    );
+    let last = offsets.last().ok_or(Error::InvalidArg)?;
+    if last.to_usize() > bytes.len() {
+        return Err(Error::InvalidArg);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,5 +134,12 @@ mod tests {
     fn owned_rows_are_supported() {
         let rows = [b"one".to_vec(), b"two".to_vec()];
         assert_eq!(rows.as_slice().row(1), b"two");
+    }
+
+    #[test]
+    fn validate_offsets_rejects_empty_and_overflow() {
+        assert_eq!(validate_offsets::<u32>(b"abc", &[]), Err(Error::InvalidArg));
+        assert_eq!(validate_offsets(b"abc", &[0u32, 4]), Err(Error::InvalidArg));
+        assert_eq!(validate_offsets(b"abc", &[0u32, 3]), Ok(()));
     }
 }
