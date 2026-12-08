@@ -9,12 +9,10 @@ use std::ops::ControlFlow;
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
 
-use super::TrainResult;
 use super::plan::{Plan, ThresholdPolicy};
 use super::sort::sort_tokens;
-use crate::core::dictionary::{CompactDictionary, Dictionary, pad_raw};
+use crate::core::dictionary::{CompactDictionary, pad_raw};
 use crate::core::types::MAX_TOKEN_SIZE;
-use crate::encoding::dictionary_matcher::DictionaryMatcher;
 use crate::encoding::lpm::LongestPrefixMatcher;
 
 #[inline(always)]
@@ -297,14 +295,11 @@ impl DictionaryBuilder {
         ControlFlow::Continue(())
     }
 
-    pub(super) fn finish(self) -> TrainResult {
+    pub(super) fn finish(self) -> CompactDictionary {
         // Sort the tokens into final order, pad, and seal exactly once: the only
         // `CompactDictionary` that exists is sorted and read-padded by construction.
-        // The merge-loop matcher used unsorted ids, so rebuild it from the sealed dict.
         let (mut bytes, offsets) = sort_tokens(&self.dict_bytes, &self.dict_offsets);
         pad_raw(&mut bytes, &offsets);
-        let dict = CompactDictionary::from_raw(bytes, offsets);
-        let lpm = DictionaryMatcher::from_dictionary(dict.as_view());
-        TrainResult { dict, lpm }
+        CompactDictionary::from_raw(bytes, offsets)
     }
 }

@@ -155,8 +155,8 @@ mod tests {
                         let sample = selected_rows(&rows, &order, budget);
                         let _ = chunked(sample, chunk, |row| builder.scan(row));
                         let copied = builder.finish();
-                        assert_eq!(in_place.dict.bytes(), copied.dict.bytes());
-                        assert_eq!(in_place.dict.offsets(), copied.dict.offsets());
+                        assert_eq!(in_place.bytes(), copied.bytes());
+                        assert_eq!(in_place.offsets(), copied.offsets());
                     }
                 }
             }

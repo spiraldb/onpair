@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! CompactDictionary training: discover merge tokens by a frequency-threshold scan,
-//! then sort the dictionary lexicographically.
+//! Training: rows and a config in, a sorted, read-padded [`CompactDictionary`]
+//! out. Merge tokens are discovered by a frequency-threshold scan, then sorted
+//! lexicographically.
 //!
 //! The first 256 tokens are always the single-byte values `0x00..=0xFF`
 //! (completeness); subsequent tokens are pair merges discovered during the
@@ -19,7 +20,6 @@
 
 use crate::core::dictionary::CompactDictionary;
 use crate::encoding::config::TrainingConfig;
-use crate::encoding::dictionary_matcher::DictionaryMatcher;
 use crate::encoding::rows::Rows;
 
 mod builder;
@@ -33,19 +33,11 @@ use copy::{COPY_CHUNK, chunked};
 use plan::Plan;
 use sample::{random_seed, selected_rows, training_order};
 
-/// Result of [`train`]: a sorted dictionary and a matching matcher whose token
-/// ids correspond to the dictionary's sorted order. The dictionary is **not**
-/// yet read-padded — the parser pads it when it builds a column.
-#[derive(Debug, Clone)]
-pub(crate) struct TrainResult {
-    pub(crate) dict: CompactDictionary,
-    pub(crate) lpm: DictionaryMatcher,
-}
-
-/// Discover merge tokens via frequency-threshold scanning, then sort the
-/// dictionary lexicographically. The caller guarantees `cfg.max_dict_bits` is in
-/// `9..=16`.
-pub(crate) fn train<R: Rows + ?Sized>(rows: &R, cfg: &TrainingConfig) -> TrainResult {
+/// Train a dictionary on `rows`. It is sorted, complete (every single byte is a
+/// token) and read-padded, as
+/// [`DictionaryMatcher::from_dictionary`](crate::encoding::dictionary_matcher::DictionaryMatcher::from_dictionary)
+/// requires. The caller guarantees `cfg.max_dict_bits` is in `9..=16`.
+pub(crate) fn train<R: Rows + ?Sized>(rows: &R, cfg: &TrainingConfig) -> CompactDictionary {
     let total_bytes = rows.total_bytes();
     let plan = Plan::resolve(cfg, total_bytes);
     let seed = cfg.seed.unwrap_or_else(random_seed);
@@ -78,7 +70,7 @@ mod tests {
         random_ascii_strings as make_random_strings, user_strings as make_user_strings,
     };
 
-    fn train_strings<S: AsRef<[u8]>>(strings: &[S], cfg: &TrainingConfig) -> TrainResult {
+    fn train_strings<S: AsRef<[u8]>>(strings: &[S], cfg: &TrainingConfig) -> CompactDictionary {
         let raw = make_raw(strings);
         train(&ArrowRows::new(&raw.data, &raw.offsets), cfg)
     }
@@ -103,22 +95,22 @@ mod tests {
 
     #[test]
     fn base_tokens_always_single_bytes() {
-        let result = train_strings(&make_user_strings(50), &TrainingConfig::default());
-        check_base_tokens(result.dict.as_view());
+        let dict = train_strings(&make_user_strings(50), &TrainingConfig::default());
+        check_base_tokens(dict.as_view());
     }
 
     #[test]
     fn base_tokens_on_empty_input() {
-        let result = train(&ArrowRows::new(&[], &[0u32]), &TrainingConfig::default());
-        check_base_tokens(result.dict.as_view());
-        assert_eq!(result.dict.num_tokens(), 256);
+        let dict = train(&ArrowRows::new(&[], &[0u32]), &TrainingConfig::default());
+        check_base_tokens(dict.as_view());
+        assert_eq!(dict.num_tokens(), 256);
     }
 
     #[test]
     fn base_tokens_on_single_empty_string() {
-        let result = train(&ArrowRows::new(&[], &[0u32, 0]), &TrainingConfig::default());
-        check_base_tokens(result.dict.as_view());
-        assert_eq!(result.dict.num_tokens(), 256);
+        let dict = train(&ArrowRows::new(&[], &[0u32, 0]), &TrainingConfig::default());
+        check_base_tokens(dict.as_view());
+        assert_eq!(dict.num_tokens(), 256);
     }
 
     #[test]
@@ -128,8 +120,8 @@ mod tests {
             threshold: ThresholdSpec::Fixed(2),
             seed: Some(42),
         };
-        let result = train_strings(&make_user_strings(500), &cfg);
-        assert!(result.dict.num_tokens() <= max_dict_size(cfg.max_dict_bits));
+        let dict = train_strings(&make_user_strings(500), &cfg);
+        assert!(dict.num_tokens() <= max_dict_size(cfg.max_dict_bits));
     }
 
     #[test]
@@ -141,14 +133,14 @@ mod tests {
             seed: Some(42),
             ..Default::default()
         };
-        assert!(train_strings(&corpus, &cfg_low).dict.num_tokens() > 256);
+        assert!(train_strings(&corpus, &cfg_low).num_tokens() > 256);
 
         let cfg_high = TrainingConfig {
             threshold: ThresholdSpec::Fixed(101),
             seed: Some(42),
             ..Default::default()
         };
-        assert_eq!(train_strings(&corpus, &cfg_high).dict.num_tokens(), 256);
+        assert_eq!(train_strings(&corpus, &cfg_high).num_tokens(), 256);
     }
 
     #[test]
@@ -159,8 +151,8 @@ mod tests {
             seed: Some(42),
             ..Default::default()
         };
-        let result = train_strings(&corpus, &cfg);
-        let view = result.dict.as_view();
+        let dict = train_strings(&corpus, &cfg);
+        let view = dict.as_view();
         let found = (0..view.num_tokens()).any(|i| view.token(i as Token) == b"ab");
         assert!(found, "merged token \"ab\" not found in dictionary");
     }
@@ -174,36 +166,23 @@ mod tests {
         };
         let r1 = train_strings(&corpus, &cfg);
         let r2 = train_strings(&corpus, &cfg);
-        assert_eq!(r1.dict.bytes(), r2.dict.bytes());
-        assert_eq!(r1.dict.offsets(), r2.dict.offsets());
+        assert_eq!(r1.bytes(), r2.bytes());
+        assert_eq!(r1.offsets(), r2.offsets());
     }
 
     #[test]
     fn dictionary_is_always_sorted() {
-        let result = train_strings(&make_user_strings(100), &TrainingConfig::default());
-        assert!(is_lex_sorted(result.dict.as_view()));
-    }
-
-    #[test]
-    fn lpm_remaps_correctly() {
-        let result = train_strings(&make_user_strings(30), &TrainingConfig::default());
-        let view = result.dict.as_view();
-        let n = view.num_tokens();
-        for id in 0..n {
-            let bytes = view.token(id as Token);
-            let (tok, len) = result.lpm.find_longest_match(bytes);
-            assert_eq!(tok, id as Token, "id mismatch for token {id}");
-            assert_eq!(len, bytes.len(), "length mismatch for token {id}");
-        }
+        let dict = train_strings(&make_user_strings(100), &TrainingConfig::default());
+        assert!(is_lex_sorted(dict.as_view()));
     }
 
     #[test]
     fn no_token_exceeds_max_token_size() {
-        let result = train_strings(
+        let dict = train_strings(
             &make_random_strings(100, 50, 99),
             &TrainingConfig::default(),
         );
-        let view = result.dict.as_view();
+        let view = dict.as_view();
         for i in 0..view.num_tokens() {
             assert!(
                 view.token(i as Token).len() <= MAX_TOKEN_SIZE,
@@ -232,8 +211,8 @@ mod tests {
             ("fixed_len", make_fixed_length_strings(20, MAX_TOKEN_SIZE)),
         ];
         for (name, c) in &corpora {
-            let result = train_strings(c, &cfg);
-            let view = result.dict.as_view();
+            let dict = train_strings(c, &cfg);
+            let view = dict.as_view();
             for i in 0..view.num_tokens() {
                 assert!(
                     !view.token(i as Token).is_empty(),
@@ -246,19 +225,14 @@ mod tests {
     #[test]
     fn dynamic_threshold_produces_merged_tokens() {
         let cfg = capped_config(16, 0.5, 4096);
-        assert!(
-            train_strings(&make_user_strings(200), &cfg)
-                .dict
-                .num_tokens()
-                > 256
-        );
+        assert!(train_strings(&make_user_strings(200), &cfg).num_tokens() > 256);
     }
 
     #[test]
     fn dynamic_threshold_does_not_exceed_capacity() {
         let cfg = capped_config(12, 1.0, 4096);
-        let result = train_strings(&make_user_strings(500), &cfg);
-        assert!(result.dict.num_tokens() <= max_dict_size(cfg.max_dict_bits));
+        let dict = train_strings(&make_user_strings(500), &cfg);
+        assert!(dict.num_tokens() <= max_dict_size(cfg.max_dict_bits));
     }
 
     #[test]
@@ -276,15 +250,15 @@ mod tests {
 
         let contiguous = train(&ArrowRows::new(&raw.data, &raw.offsets), &cfg);
         let by_rows = train(slices.as_slice(), &cfg);
-        assert_eq!(contiguous.dict.bytes(), by_rows.dict.bytes());
-        assert_eq!(contiguous.dict.offsets(), by_rows.dict.offsets());
+        assert_eq!(contiguous.bytes(), by_rows.bytes());
+        assert_eq!(contiguous.offsets(), by_rows.offsets());
     }
 
     #[test]
     fn dynamic_threshold_dictionary_is_sorted() {
         let cfg = capped_config(16, 0.3, 4096);
         assert!(is_lex_sorted(
-            train_strings(&make_user_strings(100), &cfg).dict.as_view()
+            train_strings(&make_user_strings(100), &cfg).as_view()
         ));
     }
 
@@ -312,14 +286,14 @@ mod tests {
         assert!(fraction < 1.0, "the cap must bind: fraction={fraction}");
         let capped = train_strings(&strings, &capped_config(bits, 1.0, cap));
         let equivalent = train_strings(&strings, &capped_config(bits, fraction, u32::MAX));
-        assert_eq!(capped.dict.bytes(), equivalent.dict.bytes());
-        assert_eq!(capped.dict.offsets(), equivalent.dict.offsets());
+        assert_eq!(capped.bytes(), equivalent.bytes());
+        assert_eq!(capped.offsets(), equivalent.offsets());
     }
 
     #[test]
     fn no_duplicate_tokens_in_dictionary() {
-        let result = train_strings(&make_user_strings(100), &TrainingConfig::default());
-        let view = result.dict.as_view();
+        let dict = train_strings(&make_user_strings(100), &TrainingConfig::default());
+        let view = dict.as_view();
         let n = view.num_tokens();
         for i in 1..n {
             assert!(
@@ -338,9 +312,9 @@ mod tests {
             seed: Some(42),
             ..Default::default()
         };
-        let result = train_strings(&make_homogeneous_strings(50, 16, b'a'), &cfg);
-        assert!(result.dict.num_tokens() > 256);
-        check_base_tokens(result.dict.as_view());
+        let dict = train_strings(&make_homogeneous_strings(50, 16, b'a'), &cfg);
+        assert!(dict.num_tokens() > 256);
+        check_base_tokens(dict.as_view());
     }
 
     #[test]
@@ -350,9 +324,9 @@ mod tests {
             seed: Some(42),
             ..Default::default()
         };
-        let result = train_strings(&make_alternating_strings(50, 16), &cfg);
-        assert!(result.dict.num_tokens() > 256);
-        check_base_tokens(result.dict.as_view());
+        let dict = train_strings(&make_alternating_strings(50, 16), &cfg);
+        assert!(dict.num_tokens() > 256);
+        check_base_tokens(dict.as_view());
     }
 
     #[test]
@@ -362,10 +336,10 @@ mod tests {
             seed: Some(42),
             ..Default::default()
         };
-        let result = train_strings(&make_mixed_length_strings(200, 64, 7), &cfg);
-        check_base_tokens(result.dict.as_view());
-        assert!(is_lex_sorted(result.dict.as_view()));
-        assert!(result.dict.num_tokens() <= max_dict_size(cfg.max_dict_bits));
+        let dict = train_strings(&make_mixed_length_strings(200, 64, 7), &cfg);
+        check_base_tokens(dict.as_view());
+        assert!(is_lex_sorted(dict.as_view()));
+        assert!(dict.num_tokens() <= max_dict_size(cfg.max_dict_bits));
     }
 
     #[test]
@@ -377,14 +351,11 @@ mod tests {
                 seed: Some(42),
                 ..Default::default()
             };
-            let result = train_strings(&corpus, &cfg);
-            check_base_tokens(result.dict.as_view());
+            let dict = train_strings(&corpus, &cfg);
+            check_base_tokens(dict.as_view());
+            assert!(is_lex_sorted(dict.as_view()), "not sorted for bits={b}");
             assert!(
-                is_lex_sorted(result.dict.as_view()),
-                "not sorted for bits={b}"
-            );
-            assert!(
-                result.dict.num_tokens() <= max_dict_size(b),
+                dict.num_tokens() <= max_dict_size(b),
                 "overflow for bits={b}"
             );
         }
