@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Frozen longest-prefix matcher for encoding. [`StaticLpm`] is built
-//! from the final, sorted dictionary and overlaps several independent searches.
+//! Frozen longest-prefix matcher for parsing. [`StaticLpm`] is built once from
+//! the final, sorted dictionary, so a token's id is its index, and runs several
+//! independent searches in step so their memory loads overlap. On x86-64,
+//! `FlatMatcher` lends its tables to the parser's vector lanes.
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{

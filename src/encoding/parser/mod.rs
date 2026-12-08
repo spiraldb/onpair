@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! The trained encoder: pairs a [`CompactDictionary`] with a [`StaticLpm`]
-//! that drives encoding. Build with [`Parser::train`]; encode with
-//! [`Parser::parse`].
+//! Parsing: a trained dictionary and rows in, a [`Column`] of codes out.
+//!
+//! [`Parser`] holds the dictionary and a [`StaticLpm`] built from it;
+//! [`Parser::train`] runs the trainer first. Each row is encoded greedily:
+//! every code is the longest token that prefixes the rest of the row. The work
+//! is done by:
+//! - [`lanes`]: cuts the input into batches, and each batch into lanes of rows
+//!   that advance together, on the fastest path the CPU has;
+//! - `vector` (x86-64 only): the lanes in AVX-512 or AVX2 registers, on Intel
+//!   CPUs whose gathers are fast.
 
 use crate::column::Column;
 use crate::core::dictionary::{CompactDictionary, Dictionary};
@@ -20,23 +27,27 @@ mod vector;
 
 use lanes::LaneBuffers;
 
-/// A trained encoder. Holds the [`CompactDictionary`] (cloned into each
-/// [`Column`] so columns are self-contained) and a crate-private, encode-side
-/// longest-prefix matcher built from it.
+/// Encodes rows with a trained dictionary.
+///
+/// [`Parser::train`] learns the dictionary from rows, and [`Parser::parse`]
+/// encodes rows with it into a [`Column`].
 ///
 /// Each row is encoded greedily and on its own: every code is the longest
 /// dictionary token that prefixes the rest of its row. Equality, prefix and
 /// substring search over the codes rely on this, see [`search`](crate::search).
 #[derive(Debug, Clone)]
 pub struct Parser {
-    /// The trained dictionary: sorted and read-padded.
+    /// The trained dictionary: sorted and read-padded. Columns get a copy of
+    /// it, but their codes come from a matcher built from it at training:
+    /// replacing it makes the codes refer to the wrong tokens.
     pub dict: CompactDictionary,
+    /// Finds the longest token at each position of a row; built from `dict`.
     pub(crate) lpm: StaticLpm,
 }
 
 impl Parser {
-    /// Train a dictionary against `bytes` / `offsets` and build the matching
-    /// matcher. `offsets` has length `n + 1`.
+    /// Learn a dictionary from the rows of an Arrow `(bytes, offsets)` pair:
+    /// row `i` is `bytes[offsets[i]..offsets[i + 1]]`.
     ///
     /// # Errors
     /// [`Error::InvalidArg`] if `offsets` is empty or its last entry exceeds
@@ -53,7 +64,8 @@ impl Parser {
         Self::train_rows(&ArrowRows::new(bytes, offsets), cfg)
     }
 
-    /// Train directly from a [`Rows`] input without flattening it first.
+    /// Like [`Parser::train`], for rows in any [`Rows`] form, such as a slice
+    /// of byte strings, rather than one Arrow `(bytes, offsets)` pair.
     pub fn train_rows<R: Rows + ?Sized>(rows: &R, cfg: Config) -> Self {
         let internal_cfg: TrainingConfig = cfg.into();
         Self::new(train(rows, &internal_cfg))
@@ -66,9 +78,9 @@ impl Parser {
         Self { dict, lpm }
     }
 
-    /// Encode `bytes` / `offsets` using this parser. The dictionary is cloned
-    /// into the returned [`Column`], so the column is self-contained — the
-    /// strings need not be the corpus the parser was trained on.
+    /// Encode the rows of an Arrow `(bytes, offsets)` pair, which need not be
+    /// the rows the parser was trained on. The returned [`Column`] holds a copy
+    /// of the dictionary.
     ///
     /// # Errors
     /// [`Error::InvalidArg`] if `offsets` is empty or its last entry exceeds

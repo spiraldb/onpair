@@ -18,9 +18,10 @@
 //! probes only the remaining lengths from longest to shortest. Single bytes
 //! need no probe: their token id is the byte.
 //!
-//! [`DynamicLpm`] accepts inserts and drives training. Encoding uses
-//! [`StaticLpm`](crate::encoding::lpm::StaticLpm),
-//! a frozen form built from the final, sorted dictionary.
+//! [`DynamicLpm`] takes inserts, so training matches with every token added so
+//! far. Ids follow insertion order until the trainer sorts the tokens. Parsing
+//! uses [`StaticLpm`](crate::encoding::lpm::StaticLpm), built once from the
+//! final, sorted dictionary.
 
 use hashbrown::HashTable;
 

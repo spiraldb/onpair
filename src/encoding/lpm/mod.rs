@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Longest-prefix matching: given a position in the input, the longest
-//! dictionary token that starts there. Training uses [`DynamicLpm`]
-//! (`dynamic.rs`), which takes new tokens as it scans; parsing uses
-//! [`StaticLpm`] (`static/`), built once from the sorted dictionary.
+//! Longest-prefix matching: at a position in the input, the longest
+//! dictionary token that starts there. Both phases of encoding run it at every
+//! step, in two forms named as for static and dynamic dictionaries:
+//! - [`DynamicLpm`] takes new tokens while training scans. It keeps tokens in
+//!   hash tables keyed by their bytes; ids follow insertion order.
+//! - [`StaticLpm`] is built once from the sorted dictionary for parsing, so a
+//!   token's id is its index. It keeps sorted 16-byte keys and prefix chains,
+//!   and runs several independent searches in step so their memory loads
+//!   overlap.
+//!
+//! The two share no code, so each checks the other: the static lpm's tests
+//! compare it with a dynamic lpm holding the same tokens (`dynamic_lpm`).
+//! Search keeps a third, `search::lookup::longest_prefix`, which narrows the
+//! sorted dictionary one byte at a time for the short patterns it tokenizes.
 
 mod dynamic;
 mod r#static;
