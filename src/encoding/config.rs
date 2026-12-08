@@ -157,42 +157,17 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Internal training config — crate-private. Kept richer than the public Config
-// so unit tests can still drive fixed-threshold training.
+// Internal training config — crate-private. Richer than the public Config only
+// in the fixed threshold, which unit tests use to make merges predictable.
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FixedThreshold {
-    pub(crate) value: u8,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub(crate) struct DynamicThreshold {
-    pub(crate) sample_fraction: f64,
-    /// At most this many sampled bytes per dictionary token.
-    pub(crate) sample_cap: usize,
-}
-
-impl Default for DynamicThreshold {
-    fn default() -> Self {
-        Self {
-            sample_fraction: 0.15,
-            sample_cap: 4096,
-        }
-    }
-}
-
 #[derive(Copy, Clone, Debug)]
-#[allow(dead_code)] // `Fixed` is used only in tests
 pub(crate) enum ThresholdSpec {
-    Fixed(FixedThreshold),
-    Dynamic(DynamicThreshold),
-}
-
-impl Default for ThresholdSpec {
-    fn default() -> Self {
-        Self::Dynamic(DynamicThreshold::default())
-    }
+    /// Merge a pair once it occurs this many times, scanning every row.
+    #[cfg_attr(not(test), expect(dead_code, reason = "only tests construct it"))]
+    Fixed(u8),
+    /// Sample the input and adapt the threshold to the sample.
+    Dynamic(Threshold),
 }
 
 #[derive(Clone, Debug)]
@@ -202,11 +177,13 @@ pub(crate) struct TrainingConfig {
     pub(crate) seed: Option<u64>,
 }
 
+/// 16 bits, [`DEFAULT_CONFIG`]'s sample, unseeded.
+#[cfg(test)]
 impl Default for TrainingConfig {
     fn default() -> Self {
         Self {
             max_dict_bits: 16,
-            threshold: ThresholdSpec::default(),
+            threshold: ThresholdSpec::Dynamic(DEFAULT_CONFIG.threshold),
             seed: None,
         }
     }
@@ -216,10 +193,7 @@ impl From<Config> for TrainingConfig {
     fn from(c: Config) -> Self {
         Self {
             max_dict_bits: c.max_dict_bits.value(),
-            threshold: ThresholdSpec::Dynamic(DynamicThreshold {
-                sample_fraction: c.threshold.value(),
-                sample_cap: c.threshold.sample_cap() as usize,
-            }),
+            threshold: ThresholdSpec::Dynamic(c.threshold),
             seed: c.seed,
         }
     }
@@ -249,6 +223,6 @@ mod tests {
         let ThresholdSpec::Dynamic(dt) = TrainingConfig::from(cfg).threshold else {
             panic!("the public config always trains with a dynamic threshold");
         };
-        assert_eq!((dt.sample_fraction, dt.sample_cap), (0.15, 2048));
+        assert_eq!(dt, threshold);
     }
 }

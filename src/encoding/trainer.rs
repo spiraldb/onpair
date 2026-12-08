@@ -227,14 +227,14 @@ impl Plan {
     fn resolve(cfg: &TrainingConfig, total_bytes: usize) -> Self {
         let capacity = max_dict_size(cfg.max_dict_bits);
         let (budget, threshold) = match cfg.threshold {
-            ThresholdSpec::Fixed(ft) => (total_bytes, ThresholdPolicy::Fixed(ft.value)),
+            ThresholdSpec::Fixed(value) => (total_bytes, ThresholdPolicy::Fixed(value)),
             ThresholdSpec::Dynamic(dt) => {
                 let total = total_bytes as f64;
-                let cap = dt.sample_cap as f64 * capacity as f64;
-                let fraction = if total * dt.sample_fraction > cap {
+                let cap = f64::from(dt.sample_cap()) * capacity as f64;
+                let fraction = if total * dt.value() > cap {
                     cap / total
                 } else {
-                    dt.sample_fraction
+                    dt.value()
                 };
                 ((total * fraction) as usize, ThresholdPolicy::Adaptive)
             }
@@ -672,7 +672,7 @@ pub(crate) mod tests {
 
     use crate::core::dictionary::{CompactDictionaryView, DictionaryView};
     use crate::core::types::Token;
-    use crate::encoding::config::{DynamicThreshold, FixedThreshold};
+    use crate::encoding::config::Threshold;
     use crate::encoding::rows::ArrowRows;
     use crate::test_corpus::{
         alternating_strings as make_alternating_strings, binary_strings as make_binary_strings,
@@ -729,7 +729,7 @@ pub(crate) mod tests {
     fn dictionary_size_does_not_exceed_capacity() {
         let cfg = TrainingConfig {
             max_dict_bits: 12,
-            threshold: ThresholdSpec::Fixed(FixedThreshold { value: 2 }),
+            threshold: ThresholdSpec::Fixed(2),
             seed: Some(42),
         };
         let result = train_strings(&make_user_strings(500), &cfg);
@@ -741,14 +741,14 @@ pub(crate) mod tests {
         let corpus: Vec<&str> = (0..100).map(|_| "ab").collect();
 
         let cfg_low = TrainingConfig {
-            threshold: ThresholdSpec::Fixed(FixedThreshold { value: 2 }),
+            threshold: ThresholdSpec::Fixed(2),
             seed: Some(42),
             ..Default::default()
         };
         assert!(train_strings(&corpus, &cfg_low).dict.num_tokens() > 256);
 
         let cfg_high = TrainingConfig {
-            threshold: ThresholdSpec::Fixed(FixedThreshold { value: 101 }),
+            threshold: ThresholdSpec::Fixed(101),
             seed: Some(42),
             ..Default::default()
         };
@@ -759,7 +759,7 @@ pub(crate) mod tests {
     fn merged_token_content_is_correct() {
         let corpus: Vec<&str> = (0..50).map(|_| "ab").collect();
         let cfg = TrainingConfig {
-            threshold: ThresholdSpec::Fixed(FixedThreshold { value: 2 }),
+            threshold: ThresholdSpec::Fixed(2),
             seed: Some(42),
             ..Default::default()
         };
@@ -898,7 +898,7 @@ pub(crate) mod tests {
     #[test]
     fn no_token_has_zero_length() {
         let cfg = TrainingConfig {
-            threshold: ThresholdSpec::Fixed(FixedThreshold { value: 2 }),
+            threshold: ThresholdSpec::Fixed(2),
             seed: Some(42),
             ..Default::default()
         };
@@ -928,14 +928,7 @@ pub(crate) mod tests {
 
     #[test]
     fn dynamic_threshold_produces_merged_tokens() {
-        let cfg = TrainingConfig {
-            threshold: ThresholdSpec::Dynamic(DynamicThreshold {
-                sample_fraction: 0.5,
-                ..Default::default()
-            }),
-            seed: Some(42),
-            ..Default::default()
-        };
+        let cfg = capped_config(16, 0.5, 4096);
         assert!(
             train_strings(&make_user_strings(200), &cfg)
                 .dict
@@ -946,14 +939,7 @@ pub(crate) mod tests {
 
     #[test]
     fn dynamic_threshold_does_not_exceed_capacity() {
-        let cfg = TrainingConfig {
-            max_dict_bits: 12,
-            threshold: ThresholdSpec::Dynamic(DynamicThreshold {
-                sample_fraction: 1.0,
-                ..Default::default()
-            }),
-            seed: Some(42),
-        };
+        let cfg = capped_config(12, 1.0, 4096);
         let result = train_strings(&make_user_strings(500), &cfg);
         assert!(result.dict.num_tokens() <= max_dict_size(cfg.max_dict_bits));
     }
@@ -1026,14 +1012,7 @@ pub(crate) mod tests {
 
             for bits in [9u8, 12, 16] {
                 for fraction in [0.15, 0.5, 1.0] {
-                    let cfg = TrainingConfig {
-                        max_dict_bits: bits,
-                        threshold: ThresholdSpec::Dynamic(DynamicThreshold {
-                            sample_fraction: fraction,
-                            ..Default::default()
-                        }),
-                        seed: Some(42),
-                    };
+                    let cfg = capped_config(bits, fraction, 4096);
                     let plan = Plan::resolve(&cfg, total_bytes);
                     let order = training_order(&rows, plan.budget, total_bytes, 42);
                     let budget = plan.budget;
@@ -1079,26 +1058,17 @@ pub(crate) mod tests {
 
     #[test]
     fn dynamic_threshold_dictionary_is_sorted() {
-        let cfg = TrainingConfig {
-            threshold: ThresholdSpec::Dynamic(DynamicThreshold {
-                sample_fraction: 0.3,
-                ..Default::default()
-            }),
-            seed: Some(42),
-            ..Default::default()
-        };
+        let cfg = capped_config(16, 0.3, 4096);
         assert!(is_lex_sorted(
             train_strings(&make_user_strings(100), &cfg).dict.as_view()
         ));
     }
 
-    fn capped_config(max_dict_bits: u8, sample_fraction: f64, sample_cap: usize) -> TrainingConfig {
+    fn capped_config(max_dict_bits: u8, sample_fraction: f64, sample_cap: u32) -> TrainingConfig {
+        let threshold = Threshold::new(sample_fraction).unwrap();
         TrainingConfig {
             max_dict_bits,
-            threshold: ThresholdSpec::Dynamic(DynamicThreshold {
-                sample_fraction,
-                sample_cap,
-            }),
+            threshold: ThresholdSpec::Dynamic(threshold.with_sample_cap(sample_cap)),
             seed: Some(42),
         }
     }
@@ -1128,7 +1098,7 @@ pub(crate) mod tests {
         assert_eq!(plan.budget, 16_777_215);
         // Fixed thresholds have no sample to cap: the scan may read every byte.
         let fixed = TrainingConfig {
-            threshold: ThresholdSpec::Fixed(FixedThreshold { value: 2 }),
+            threshold: ThresholdSpec::Fixed(2),
             ..Default::default()
         };
         assert_eq!(Plan::resolve(&fixed, 1024 * MIB).budget, 1024 * MIB);
@@ -1141,10 +1111,10 @@ pub(crate) mod tests {
         let strings = make_user_strings(2000);
         let total: usize = strings.iter().map(|s| s.len()).sum();
         let (bits, cap) = (9, 32);
-        let fraction = (cap * max_dict_size(bits)) as f64 / total as f64;
+        let fraction = (cap as usize * max_dict_size(bits)) as f64 / total as f64;
         assert!(fraction < 1.0, "the cap must bind: fraction={fraction}");
         let capped = train_strings(&strings, &capped_config(bits, 1.0, cap));
-        let equivalent = train_strings(&strings, &capped_config(bits, fraction, usize::MAX));
+        let equivalent = train_strings(&strings, &capped_config(bits, fraction, u32::MAX));
         assert_eq!(capped.dict.bytes(), equivalent.dict.bytes());
         assert_eq!(capped.dict.offsets(), equivalent.dict.offsets());
     }
@@ -1167,7 +1137,7 @@ pub(crate) mod tests {
     #[test]
     fn homogeneous_corpus_produces_merges() {
         let cfg = TrainingConfig {
-            threshold: ThresholdSpec::Fixed(FixedThreshold { value: 2 }),
+            threshold: ThresholdSpec::Fixed(2),
             seed: Some(42),
             ..Default::default()
         };
@@ -1179,7 +1149,7 @@ pub(crate) mod tests {
     #[test]
     fn alternating_corpus_produces_merges() {
         let cfg = TrainingConfig {
-            threshold: ThresholdSpec::Fixed(FixedThreshold { value: 2 }),
+            threshold: ThresholdSpec::Fixed(2),
             seed: Some(42),
             ..Default::default()
         };
@@ -1191,7 +1161,7 @@ pub(crate) mod tests {
     #[test]
     fn mixed_length_corpus_produces_valid_dictionary() {
         let cfg = TrainingConfig {
-            threshold: ThresholdSpec::Fixed(FixedThreshold { value: 2 }),
+            threshold: ThresholdSpec::Fixed(2),
             seed: Some(42),
             ..Default::default()
         };

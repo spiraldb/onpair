@@ -151,7 +151,7 @@ mod tests {
     use crate::core::dictionary::{
         CompactDictionary, CompactDictionaryView, Dictionary, DictionaryView,
     };
-    use crate::encoding::config::{FixedThreshold, ThresholdSpec, TrainingConfig};
+    use crate::encoding::config::{ThresholdSpec, TrainingConfig};
     use crate::encoding::trainer::train;
     use crate::{DEFAULT_CONFIG, MaxDictBits};
 
@@ -225,7 +225,7 @@ mod tests {
         let raw = make_raw(strings);
         let cfg = TrainingConfig {
             max_dict_bits,
-            threshold: ThresholdSpec::Fixed(FixedThreshold { value: 2 }),
+            threshold: ThresholdSpec::Fixed(2),
             seed: Some(seed),
         };
         let TrainResult { dict, lpm } = train(&ArrowRows::new(&raw.data, &raw.offsets), &cfg);
@@ -284,7 +284,7 @@ mod tests {
         let raw = make_raw(&make_homogeneous_strings(50, 40, b'a'));
         let cfg = TrainingConfig {
             max_dict_bits: 16,
-            threshold: ThresholdSpec::Fixed(FixedThreshold { value: 2 }),
+            threshold: ThresholdSpec::Fixed(2),
             seed: Some(42),
         };
         let TrainResult { dict: _, lpm } = train(&ArrowRows::new(&raw.data, &raw.offsets), &cfg);
