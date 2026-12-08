@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! The input rows both phases read. [`Rows`] is the public trait;
+//! [`ArrowRows`] views an Arrow `(bytes, offsets)` pair without copying, once
+//! [`validate_offsets`] has checked the offsets.
+
 use crate::core::offset::Offset;
 use crate::encoding::config::Error;
 
-/// A random-access sequence of byte rows used for training and encoding.
+/// A random-access sequence of byte rows, the input to training and parsing.
 pub trait Rows {
     /// Number of rows.
     fn num_rows(&self) -> usize;

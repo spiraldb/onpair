@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Interleaved greedy parsing.
+//! The parse loop. [`parse_arrow`] and [`parse_rows`] cut the input into
+//! batches of about [`BATCH_BYTES`] and parse each on the fastest path the CPU
+//! has: x86 vector lanes, AVX-512 or AVX2 rank lanes, or scalar lanes. The
+//! first 64 rows are a probe: if they average at least 16 codes per row, rows
+//! end rarely enough that the rest uses a branching row end; otherwise the row
+//! end stays branch-free.
 //!
 //! Greedy parsing is one long dependency chain: each match starts where the
 //! previous one ends, so a single row cannot go faster than one match latency

@@ -10,13 +10,14 @@
 //! scan. The result is sorted by token byte sequence with ids reassigned to
 //! match — see the [dictionary invariants](crate::CompactDictionary).
 //!
-//! [`train`] wires four steps, each in its own module:
+//! [`train`] runs four steps:
 //! 1. [`plan`]: the dictionary capacity, the scan budget and the threshold
 //!    policy, resolved once from the config and the input size;
 //! 2. [`sample`]: which rows the scan reads, and in what order;
 //! 3. [`copy`]: how their bytes reach the scan, through a 64 KiB buffer;
-//! 4. [`builder`]: the merge loop, which adds frequent pairs as tokens, then
-//!    sorts them ([`sort`]) and seals the dictionary.
+//! 4. [`builder`]: the merge loop, which matches with a dynamic lpm and adds
+//!    frequent pairs as tokens, then sorts them ([`sort`]) and seals the
+//!    dictionary.
 
 use crate::core::dictionary::CompactDictionary;
 use crate::encoding::rows::Rows;
