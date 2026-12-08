@@ -9,11 +9,11 @@ use crate::column::Column;
 use crate::core::dictionary::{CompactDictionary, Dictionary};
 use crate::core::offset::Offset;
 use crate::core::types::Token;
-use crate::encoding::config::{Config, Error, TrainingConfig};
+use crate::encoding::config::{Config, Error};
 use crate::encoding::dictionary_matcher::DictionaryMatcher;
 use crate::encoding::lanes::{self, LaneBuffers};
 use crate::encoding::rows::{ArrowRows, Rows};
-use crate::encoding::trainer::train;
+use crate::encoding::trainer::{TrainingConfig, train};
 
 /// A trained encoder. Holds the [`CompactDictionary`] (cloned into each
 /// [`Column`] so columns are self-contained) and a crate-private, encode-side
@@ -155,8 +155,7 @@ mod tests {
     use crate::core::dictionary::{
         CompactDictionary, CompactDictionaryView, Dictionary, DictionaryView,
     };
-    use crate::encoding::config::{ThresholdSpec, TrainingConfig};
-    use crate::encoding::trainer::train;
+    use crate::encoding::trainer::{ThresholdSpec, TrainingConfig, train};
     use crate::{DEFAULT_CONFIG, MaxDictBits};
 
     fn encode_strings<O: Offset>(

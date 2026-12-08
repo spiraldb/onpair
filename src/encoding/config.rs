@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Public training configuration and the crate-internal form it lowers to.
+//! Public training configuration.
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Public config.
@@ -156,52 +156,10 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal training config — crate-private. Richer than the public Config only
-// in the fixed threshold, which unit tests use to make merges predictable.
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Copy, Clone, Debug)]
-pub(crate) enum ThresholdSpec {
-    /// Merge a pair once it occurs this many times, scanning every row.
-    #[cfg_attr(not(test), expect(dead_code, reason = "only tests construct it"))]
-    Fixed(u8),
-    /// Sample the input and adapt the threshold to the sample.
-    Dynamic(Threshold),
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct TrainingConfig {
-    pub(crate) max_dict_bits: u8,
-    pub(crate) threshold: ThresholdSpec,
-    pub(crate) seed: Option<u64>,
-}
-
-/// 16 bits, [`DEFAULT_CONFIG`]'s sample, unseeded.
-#[cfg(test)]
-impl Default for TrainingConfig {
-    fn default() -> Self {
-        Self {
-            max_dict_bits: 16,
-            threshold: ThresholdSpec::Dynamic(DEFAULT_CONFIG.threshold),
-            seed: None,
-        }
-    }
-}
-
-impl From<Config> for TrainingConfig {
-    fn from(c: Config) -> Self {
-        Self {
-            max_dict_bits: c.max_dict_bits.value(),
-            threshold: ThresholdSpec::Dynamic(c.threshold),
-            seed: c.seed,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoding::trainer::{ThresholdSpec, TrainingConfig};
 
     #[test]
     fn default_config_uses_a_deterministic_seed() {

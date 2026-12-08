@@ -19,7 +19,6 @@
 //!    sorts them ([`sort`]) and seals the dictionary.
 
 use crate::core::dictionary::CompactDictionary;
-use crate::encoding::config::TrainingConfig;
 use crate::encoding::rows::Rows;
 
 mod builder;
@@ -31,6 +30,9 @@ mod sort;
 use builder::DictionaryBuilder;
 use copy::{COPY_CHUNK, chunked};
 use plan::Plan;
+#[cfg(test)]
+pub(crate) use plan::ThresholdSpec;
+pub(crate) use plan::TrainingConfig;
 use sample::{random_seed, selected_rows, training_order};
 
 /// Train a dictionary on `rows`. It is sorted, complete (every single byte is a
@@ -59,7 +61,7 @@ mod tests {
 
     use crate::core::dictionary::{CompactDictionaryView, Dictionary, DictionaryView};
     use crate::core::types::{MAX_TOKEN_SIZE, Token};
-    use crate::encoding::config::{Threshold, ThresholdSpec};
+    use crate::encoding::config::Threshold;
     use crate::encoding::rows::ArrowRows;
     use crate::encoding::trainer::plan::max_dict_size;
     use crate::test_corpus::{

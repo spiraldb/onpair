@@ -1,10 +1,51 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! The training plan: dictionary capacity, scan budget and threshold policy,
-//! resolved once from the config and the input size.
+//! What training is asked to do, and what that means for one input: the
+//! internal [`TrainingConfig`], and the [`Plan`] resolved from it once for the
+//! input size (dictionary capacity, scan budget and threshold policy).
 
-use crate::encoding::config::{ThresholdSpec, TrainingConfig};
+use crate::encoding::config::{Config, Threshold};
+
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum ThresholdSpec {
+    /// Merge a pair once it occurs this many times, scanning every row.
+    #[cfg_attr(not(test), expect(dead_code, reason = "only tests construct it"))]
+    Fixed(u8),
+    /// Sample the input and adapt the threshold to the sample.
+    Dynamic(Threshold),
+}
+
+/// The config training runs with: the public [`Config`], plus a fixed threshold
+/// that unit tests use to make merges predictable.
+#[derive(Clone, Debug)]
+pub(crate) struct TrainingConfig {
+    pub(crate) max_dict_bits: u8,
+    pub(crate) threshold: ThresholdSpec,
+    pub(crate) seed: Option<u64>,
+}
+
+/// 16 bits, [`DEFAULT_CONFIG`](crate::DEFAULT_CONFIG)'s sample, unseeded.
+#[cfg(test)]
+impl Default for TrainingConfig {
+    fn default() -> Self {
+        Self {
+            max_dict_bits: 16,
+            threshold: ThresholdSpec::Dynamic(crate::DEFAULT_CONFIG.threshold),
+            seed: None,
+        }
+    }
+}
+
+impl From<Config> for TrainingConfig {
+    fn from(c: Config) -> Self {
+        Self {
+            max_dict_bits: c.max_dict_bits.value(),
+            threshold: ThresholdSpec::Dynamic(c.threshold),
+            seed: c.seed,
+        }
+    }
+}
 
 /// Largest dictionary size for a training budget: `2^max_dict_bits`.
 ///
