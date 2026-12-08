@@ -37,6 +37,18 @@ impl Default for TrainingConfig {
     }
 }
 
+#[cfg(test)]
+impl TrainingConfig {
+    /// 16 bits, a fixed `threshold`, seed 42: merges every test can predict.
+    pub(crate) fn fixed(threshold: u8) -> Self {
+        Self {
+            max_dict_bits: 16,
+            threshold: ThresholdSpec::Fixed(threshold),
+            seed: Some(42),
+        }
+    }
+}
+
 impl From<Config> for TrainingConfig {
     fn from(c: Config) -> Self {
         Self {
@@ -136,10 +148,7 @@ mod tests {
         let plan = Plan::resolve(&capped_config(12, 0.15, 4096), 111_848_110);
         assert_eq!(plan.budget, 16_777_215);
         // Fixed thresholds have no sample to cap: the scan may read every byte.
-        let fixed = TrainingConfig {
-            threshold: ThresholdSpec::Fixed(2),
-            ..Default::default()
-        };
+        let fixed = TrainingConfig::fixed(2);
         assert_eq!(Plan::resolve(&fixed, 1024 * MIB).budget, 1024 * MIB);
     }
 }

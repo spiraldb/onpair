@@ -119,8 +119,7 @@ mod tests {
     fn dictionary_size_does_not_exceed_capacity() {
         let cfg = TrainingConfig {
             max_dict_bits: 12,
-            threshold: ThresholdSpec::Fixed(2),
-            seed: Some(42),
+            ..TrainingConfig::fixed(2)
         };
         let dict = train_strings(&make_user_strings(500), &cfg);
         assert!(dict.num_tokens() <= max_dict_size(cfg.max_dict_bits));
@@ -130,29 +129,17 @@ mod tests {
     fn threshold_gates_merges() {
         let corpus: Vec<&str> = (0..100).map(|_| "ab").collect();
 
-        let cfg_low = TrainingConfig {
-            threshold: ThresholdSpec::Fixed(2),
-            seed: Some(42),
-            ..Default::default()
-        };
+        let cfg_low = TrainingConfig::fixed(2);
         assert!(train_strings(&corpus, &cfg_low).num_tokens() > 256);
 
-        let cfg_high = TrainingConfig {
-            threshold: ThresholdSpec::Fixed(101),
-            seed: Some(42),
-            ..Default::default()
-        };
+        let cfg_high = TrainingConfig::fixed(101);
         assert_eq!(train_strings(&corpus, &cfg_high).num_tokens(), 256);
     }
 
     #[test]
     fn merged_token_content_is_correct() {
         let corpus: Vec<&str> = (0..50).map(|_| "ab").collect();
-        let cfg = TrainingConfig {
-            threshold: ThresholdSpec::Fixed(2),
-            seed: Some(42),
-            ..Default::default()
-        };
+        let cfg = TrainingConfig::fixed(2);
         let dict = train_strings(&corpus, &cfg);
         let view = dict.as_view();
         let found = (0..view.num_tokens()).any(|i| view.token(i as Token) == b"ab");
@@ -195,11 +182,7 @@ mod tests {
 
     #[test]
     fn no_token_has_zero_length() {
-        let cfg = TrainingConfig {
-            threshold: ThresholdSpec::Fixed(2),
-            seed: Some(42),
-            ..Default::default()
-        };
+        let cfg = TrainingConfig::fixed(2);
         let corpora: Vec<(&str, Vec<Vec<u8>>)> = vec![
             ("random", make_random_strings(100, 50, 77)),
             (
@@ -309,11 +292,7 @@ mod tests {
 
     #[test]
     fn homogeneous_corpus_produces_merges() {
-        let cfg = TrainingConfig {
-            threshold: ThresholdSpec::Fixed(2),
-            seed: Some(42),
-            ..Default::default()
-        };
+        let cfg = TrainingConfig::fixed(2);
         let dict = train_strings(&make_homogeneous_strings(50, 16, b'a'), &cfg);
         assert!(dict.num_tokens() > 256);
         check_base_tokens(dict.as_view());
@@ -321,11 +300,7 @@ mod tests {
 
     #[test]
     fn alternating_corpus_produces_merges() {
-        let cfg = TrainingConfig {
-            threshold: ThresholdSpec::Fixed(2),
-            seed: Some(42),
-            ..Default::default()
-        };
+        let cfg = TrainingConfig::fixed(2);
         let dict = train_strings(&make_alternating_strings(50, 16), &cfg);
         assert!(dict.num_tokens() > 256);
         check_base_tokens(dict.as_view());
@@ -333,11 +308,7 @@ mod tests {
 
     #[test]
     fn mixed_length_corpus_produces_valid_dictionary() {
-        let cfg = TrainingConfig {
-            threshold: ThresholdSpec::Fixed(2),
-            seed: Some(42),
-            ..Default::default()
-        };
+        let cfg = TrainingConfig::fixed(2);
         let dict = train_strings(&make_mixed_length_strings(200, 64, 7), &cfg);
         check_base_tokens(dict.as_view());
         assert!(is_lex_sorted(dict.as_view()));
