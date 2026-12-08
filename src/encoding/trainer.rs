@@ -335,14 +335,8 @@ pub(crate) fn train<R: Rows + ?Sized>(rows: &R, cfg: &TrainingConfig) -> TrainRe
     let budget = scan_budget(cfg.threshold, total_bytes);
 
     let mut builder = DictionaryBuilder::new(cfg, total_bytes);
-    let mut sample = selected_rows(rows, &order, budget.unwrap_or(usize::MAX));
-    // Rows are copied only when the sample is at most half the input.
-    let _ = match budget {
-        Some(budget) if budget <= total_bytes / 2 => {
-            chunked(sample, COPY_CHUNK, |row| builder.scan(row))
-        }
-        _ => sample.try_for_each(|row| builder.scan(row)),
-    };
+    let sample = selected_rows(rows, &order, budget.unwrap_or(usize::MAX));
+    let _ = chunked(sample, COPY_CHUNK, |row| builder.scan(row));
     builder.finish()
 }
 

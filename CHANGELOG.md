@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   size of the former copy: the sample (up to 16 MiB at 12 bits and 256 MiB at
   16 bits with the default cap) plus 8 bytes per sampled row. Dictionaries are
   unchanged.
+- Samples larger than half the input, which only a sample fraction above 0.5
+  gives, also go through the 64 KiB buffer instead of being scanned in place.
+  Short rows train up to 46% faster. Dictionaries are unchanged.
 - `rand` is no longer a dependency. Sampling used `rand`'s `StdRng`, a
   cryptographic generator (ChaCha12) whose output `rand` does not guarantee
   across versions or platforms. It now uses a built-in, non-cryptographic
