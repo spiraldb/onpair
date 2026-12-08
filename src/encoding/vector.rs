@@ -44,8 +44,8 @@ use fearless_simd::x86::{Avx2, Avx512};
 
 use crate::core::offset::Offset;
 use crate::core::types::{MAX_TOKEN_SIZE, Token};
-use crate::encoding::dictionary_matcher::{DictionaryMatcher, FlatMatcher};
 use crate::encoding::lanes::OffsetLike;
+use crate::encoding::lpm::{DictionaryMatcher, FlatMatcher};
 
 /// Lanes per AVX-512 vector.
 const WIDTH: usize = 8;
