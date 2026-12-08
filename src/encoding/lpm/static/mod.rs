@@ -1076,5 +1076,4 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "dictionary_matcher_rank_tests.rs"]
 mod rank_tests;

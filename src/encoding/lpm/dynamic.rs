@@ -19,7 +19,7 @@
 //! need no probe: their token id is the byte.
 //!
 //! [`LongestPrefixMatcher`] accepts inserts and drives training. Encoding uses
-//! [`DictionaryMatcher`](crate::encoding::dictionary_matcher::DictionaryMatcher),
+//! [`DictionaryMatcher`](crate::encoding::lpm::DictionaryMatcher),
 //! a frozen form built from the final, sorted dictionary.
 
 use hashbrown::HashTable;

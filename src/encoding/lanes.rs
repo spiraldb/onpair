@@ -19,7 +19,7 @@ use fearless_simd::Level;
 
 use crate::core::offset::Offset;
 use crate::core::types::{MAX_TOKEN_SIZE, Token};
-use crate::encoding::dictionary_matcher::DictionaryMatcher;
+use crate::encoding::lpm::DictionaryMatcher;
 use crate::encoding::rows::Rows;
 #[cfg(target_arch = "x86_64")]
 use crate::encoding::vector;
