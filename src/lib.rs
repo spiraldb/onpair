@@ -149,7 +149,7 @@ pub use crate::encoding::rows::Rows;
 /// [`Error::InvalidArg`] if `offsets` is empty or its last entry exceeds
 /// `bytes.len()`.
 pub fn compress<O: Offset>(bytes: &[u8], offsets: &[O], cfg: Config) -> Result<Column<O>, Error> {
-    encoding::parser::validate_offsets(bytes, offsets)?;
+    encoding::rows::validate_offsets(bytes, offsets)?;
     let parser = Parser::train_unchecked(bytes, offsets, cfg);
     Ok(parser.parse_unchecked(bytes, offsets))
 }

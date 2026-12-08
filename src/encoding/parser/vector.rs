@@ -3,7 +3,7 @@
 
 //! Greedy parsing with the lanes in AVX-512 or AVX2 vectors.
 //!
-//! The scalar lanes of [`lanes`](crate::encoding::lanes) spend most of their
+//! The scalar lanes of [`lanes`](super::lanes) spend most of their
 //! time on instructions: each lane runs its own search. Here eight lanes share
 //! one AVX-512 vector, or four lanes one AVX2 vector, and every search step is
 //! a gather and a compare for all of them. Several vectors advance together,
@@ -42,9 +42,9 @@ use std::sync::OnceLock;
 use fearless_simd::Level;
 use fearless_simd::x86::{Avx2, Avx512};
 
+use super::OffsetLike;
 use crate::core::offset::Offset;
 use crate::core::types::{MAX_TOKEN_SIZE, Token};
-use crate::encoding::lanes::OffsetLike;
 use crate::encoding::lpm::{FlatMatcher, StaticLpm};
 
 /// Lanes per AVX-512 vector.
