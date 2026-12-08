@@ -89,62 +89,72 @@ const fn max_dict_size(max_dict_bits: u8) -> usize {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DynamicThresholdController — adaptive merge threshold.
+// Meter and AdaptiveThreshold — when the scan stops, how the threshold adapts.
 // ─────────────────────────────────────────────────────────────────────────────
 
-struct DynamicThresholdController {
+/// Bytes the scan has read, against its budget. The scan stops once it has read
+/// more than the budget, within the token that crosses it.
+struct Meter {
+    read: usize,
+    budget: usize,
+}
+
+impl Meter {
+    /// Count `n` more bytes read. Breaks once more than the budget is read.
+    #[inline]
+    fn add(&mut self, n: usize) -> ControlFlow<Stop> {
+        self.read += n;
+        if self.read > self.budget {
+            ControlFlow::Break(Stop::BudgetSpent)
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+/// The adaptive merge threshold. Every `check_interval` new tokens, it compares
+/// the recent rate of new tokens per byte read with the rate that would fill the
+/// dictionary just as the budget runs out. It raises the threshold when tokens
+/// come more than twice that fast, and lowers it when they come at less than
+/// half.
+struct AdaptiveThreshold {
+    /// Tokens to add: the dictionary capacity less the 256 single bytes.
     capacity: usize,
-    scan_budget: usize,
     check_interval: usize,
     threshold: u8,
     entries_created: usize,
-    bytes_scanned: usize,
     entries_at_check: usize,
     bytes_at_check: usize,
     next_checkpoint: usize,
 }
 
-impl DynamicThresholdController {
-    fn new(capacity: usize, scan_budget: usize) -> Self {
+impl AdaptiveThreshold {
+    fn new(capacity: usize) -> Self {
         let check_interval = (capacity / 128).max(64);
         Self {
             capacity,
-            scan_budget,
             check_interval,
             threshold: 2,
             entries_created: 0,
-            bytes_scanned: 0,
             entries_at_check: 0,
             bytes_at_check: 0,
             next_checkpoint: check_interval,
         }
     }
 
-    #[inline]
-    fn get(&self) -> u8 {
+    /// Count a new token, added once `meter` has read its bytes. Returns the
+    /// threshold for the rest of the scan.
+    fn on_entry(&mut self, meter: &Meter) -> u8 {
+        self.entries_created += 1;
+        if self.entries_created >= self.next_checkpoint {
+            self.rebalance(meter);
+        }
         self.threshold
     }
 
-    #[inline]
-    fn budget_exhausted(&self) -> bool {
-        self.bytes_scanned > self.scan_budget
-    }
-
-    #[inline]
-    fn on_bytes_scanned(&mut self, n: usize) {
-        self.bytes_scanned += n;
-    }
-
-    fn on_entry_created(&mut self) {
-        self.entries_created += 1;
-        if self.entries_created >= self.next_checkpoint {
-            self.rebalance();
-        }
-    }
-
-    fn rebalance(&mut self) {
+    fn rebalance(&mut self, meter: &Meter) {
         let delta_e = self.entries_created - self.entries_at_check;
-        let delta_b = self.bytes_scanned - self.bytes_at_check;
+        let delta_b = meter.read - self.bytes_at_check;
 
         let recent_rate = if delta_b > 0 {
             delta_e as f64 / delta_b as f64
@@ -157,8 +167,8 @@ impl DynamicThresholdController {
         } else {
             1
         };
-        let b_rem = if self.scan_budget > self.bytes_scanned {
-            self.scan_budget - self.bytes_scanned
+        let b_rem = if meter.budget > meter.read {
+            meter.budget - meter.read
         } else {
             1
         };
@@ -177,7 +187,7 @@ impl DynamicThresholdController {
         }
 
         self.entries_at_check = self.entries_created;
-        self.bytes_at_check = self.bytes_scanned;
+        self.bytes_at_check = meter.read;
         self.next_checkpoint = self.entries_created + self.check_interval;
     }
 }
@@ -423,7 +433,8 @@ struct DictionaryBuilder {
     dict_offsets: Vec<u32>,
     lpm: LongestPrefixMatcher,
     threshold: u8,
-    dyn_ctrl: Option<DynamicThresholdController>,
+    adaptive: Option<AdaptiveThreshold>,
+    meter: Meter,
     freq: PairFrequencies,
 }
 
@@ -441,11 +452,11 @@ impl DictionaryBuilder {
         let mut lpm = LongestPrefixMatcher::new();
         lpm.reserve(dict_capacity);
 
-        let (threshold, dyn_ctrl) = match plan.threshold {
+        let (threshold, adaptive) = match plan.threshold {
             ThresholdPolicy::Fixed(value) => (value, None),
             ThresholdPolicy::Adaptive => {
-                let ctrl = DynamicThresholdController::new(dict_capacity - 256, plan.budget);
-                (ctrl.get(), Some(ctrl))
+                let adaptive = AdaptiveThreshold::new(dict_capacity - 256);
+                (adaptive.threshold, Some(adaptive))
             }
         };
 
@@ -463,7 +474,11 @@ impl DictionaryBuilder {
             dict_offsets,
             lpm,
             threshold,
-            dyn_ctrl,
+            adaptive,
+            meter: Meter {
+                read: 0,
+                budget: plan.budget,
+            },
             freq: PairFrequencies::with_capacity(pair_capacity),
         }
     }
@@ -478,7 +493,8 @@ impl DictionaryBuilder {
             dict_offsets,
             lpm,
             threshold,
-            dyn_ctrl,
+            adaptive,
+            meter,
             freq,
         } = self;
 
@@ -488,23 +504,11 @@ impl DictionaryBuilder {
 
         let (mut prev_id, mut prev_len) = lpm.find_longest_match(row);
         let mut pos = prev_len;
-
-        if let Some(dyn_) = dyn_ctrl {
-            dyn_.on_bytes_scanned(prev_len);
-            if dyn_.budget_exhausted() {
-                return ControlFlow::Break(Stop::BudgetSpent);
-            }
-        }
+        meter.add(prev_len)?;
 
         while pos < row.len() {
             let (curr_id, curr_len) = lpm.find_longest_match(&row[pos..]);
-
-            if let Some(dyn_) = dyn_ctrl {
-                dyn_.on_bytes_scanned(curr_len);
-                if dyn_.budget_exhausted() {
-                    return ControlFlow::Break(Stop::BudgetSpent);
-                }
-            }
+            meter.add(curr_len)?;
 
             let pair_len = prev_len + curr_len;
 
@@ -520,9 +524,8 @@ impl DictionaryBuilder {
                         return ControlFlow::Break(Stop::DictionaryFull);
                     }
 
-                    if let Some(dyn_) = dyn_ctrl {
-                        dyn_.on_entry_created();
-                        *threshold = dyn_.get();
+                    if let Some(adaptive) = adaptive {
+                        *threshold = adaptive.on_entry(meter);
                     }
 
                     freq.remove(key);
