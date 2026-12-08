@@ -631,10 +631,11 @@ mod tests {
 
     use super::*;
     use crate::core::dictionary::{Dictionary, DictionaryView};
+    use crate::encoding::lpm::dynamic_lpm;
     use crate::search::tokenize;
     use crate::test_corpus::{
-        PROPERTY_ALPHABET, binary_strings, complete_dictionary, dynamic_lpm, make_raw,
-        mixed_length_strings, random_ascii_strings, user_strings,
+        PROPERTY_ALPHABET, binary_strings, complete_dictionary, make_raw, mixed_length_strings,
+        random_ascii_strings, user_strings,
     };
     use crate::{DEFAULT_CONFIG, Parser};
 

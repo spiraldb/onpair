@@ -8,7 +8,7 @@
 //! matcher over the input to produce a column.
 
 pub(crate) mod config;
-pub(crate) mod lpm;
+mod lpm;
 pub(crate) mod parser;
 pub(crate) mod rows;
-pub(crate) mod trainer;
+mod trainer;
