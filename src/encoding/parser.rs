@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! The trained encoder: pairs a [`CompactDictionary`] with a [`DictionaryMatcher`]
+//! The trained encoder: pairs a [`CompactDictionary`] with a [`StaticLpm`]
 //! that drives encoding. Build with [`Parser::train`]; encode with
 //! [`Parser::parse`].
 
@@ -11,7 +11,7 @@ use crate::core::offset::Offset;
 use crate::core::types::Token;
 use crate::encoding::config::{Config, Error};
 use crate::encoding::lanes::{self, LaneBuffers};
-use crate::encoding::lpm::DictionaryMatcher;
+use crate::encoding::lpm::StaticLpm;
 use crate::encoding::rows::{ArrowRows, Rows};
 use crate::encoding::trainer::{TrainingConfig, train};
 
@@ -26,7 +26,7 @@ use crate::encoding::trainer::{TrainingConfig, train};
 pub struct Parser {
     /// The trained dictionary: sorted and read-padded.
     pub dict: CompactDictionary,
-    pub(crate) lpm: DictionaryMatcher,
+    pub(crate) lpm: StaticLpm,
 }
 
 impl Parser {
@@ -57,7 +57,7 @@ impl Parser {
     /// Pair a trained dictionary (sorted, complete and read-padded, as
     /// [`train`] returns it) with the matcher built from it.
     fn new(dict: CompactDictionary) -> Self {
-        let lpm = DictionaryMatcher::from_dictionary(dict.as_view());
+        let lpm = StaticLpm::from_dictionary(dict.as_view());
         Self { dict, lpm }
     }
 
@@ -161,7 +161,7 @@ mod tests {
     fn encode_strings<O: Offset>(
         bytes: &[u8],
         offsets: &[O],
-        lpm: &DictionaryMatcher,
+        lpm: &StaticLpm,
     ) -> (Vec<Token>, Vec<O>) {
         let rows = ArrowRows::new(bytes, offsets);
         let mut codes = Vec::new();
@@ -240,7 +240,7 @@ mod tests {
 
     #[test]
     fn zero_strings_produces_no_codes() {
-        let lpm = DictionaryMatcher::from_dictionary(make_base_dict().as_view());
+        let lpm = StaticLpm::from_dictionary(make_base_dict().as_view());
         let (codes, row_offsets) = encode_strings::<u32>(&[], &[0], &lpm);
         assert!(codes.is_empty());
         assert_eq!(row_offsets, vec![0u32]);
@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn single_empty_string_produces_no_codes() {
-        let lpm = DictionaryMatcher::from_dictionary(make_base_dict().as_view());
+        let lpm = StaticLpm::from_dictionary(make_base_dict().as_view());
         let (codes, row_offsets) = encode_strings::<u32>(&[], &[0, 0], &lpm);
         assert!(codes.is_empty());
         assert_eq!(row_offsets, vec![0u32, 0]);
@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn row_offsets_delimit_each_row() {
-        let lpm = DictionaryMatcher::from_dictionary(make_base_dict().as_view());
+        let lpm = StaticLpm::from_dictionary(make_base_dict().as_view());
         let d = make_base_dict();
         let strings: &[&[u8]] = &[b"alpha", b"", b"beta beta", b"gamma"];
         let raw = make_raw(strings);
@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn base_tokens_single_known_string() {
-        let lpm = DictionaryMatcher::from_dictionary(make_base_dict().as_view());
+        let lpm = StaticLpm::from_dictionary(make_base_dict().as_view());
         let d = make_base_dict();
         let raw = make_raw(&["Hello, World!"]);
         let (codes, _) = encode_strings(&raw.data, &raw.offsets, &lpm);

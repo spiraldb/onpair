@@ -46,7 +46,7 @@ fn base_dictionary() -> CompactDictionary {
 
 /// Train a dictionary on `rows`. It is sorted, complete (every single byte is a
 /// token) and read-padded, as
-/// [`DictionaryMatcher::from_dictionary`](crate::encoding::lpm::DictionaryMatcher::from_dictionary)
+/// [`StaticLpm::from_dictionary`](crate::encoding::lpm::StaticLpm::from_dictionary)
 /// requires. The caller guarantees `cfg.max_dict_bits` is in `9..=16`.
 pub(crate) fn train<R: Rows + ?Sized>(rows: &R, cfg: &TrainingConfig) -> CompactDictionary {
     let total_bytes = rows.total_bytes();

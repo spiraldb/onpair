@@ -11,7 +11,7 @@ fn check<const K: usize>(
     at: &[usize; K],
     win: &[usize; K],
 ) {
-    let matcher = DictionaryMatcher::from_dictionary(dict.as_view());
+    let matcher = StaticLpm::from_dictionary(dict.as_view());
     let scalar = matcher.find_all(bytes, at, win);
     for j in 0..K {
         let view = dict.as_view();

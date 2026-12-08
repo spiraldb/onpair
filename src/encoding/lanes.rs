@@ -19,7 +19,7 @@ use fearless_simd::Level;
 
 use crate::core::offset::Offset;
 use crate::core::types::{MAX_TOKEN_SIZE, Token};
-use crate::encoding::lpm::DictionaryMatcher;
+use crate::encoding::lpm::StaticLpm;
 use crate::encoding::rows::Rows;
 #[cfg(target_arch = "x86_64")]
 use crate::encoding::vector;
@@ -90,7 +90,7 @@ pub(crate) struct LaneBuffers {
 /// The caller guarantees a valid Arrow pair: non-empty, monotonic offsets,
 /// last offset `<= bytes.len()`.
 pub(crate) fn parse_arrow<I: Offset, O: Offset>(
-    matcher: &DictionaryMatcher,
+    matcher: &StaticLpm,
     bytes: &[u8],
     offsets: &[I],
     buffers: &mut LaneBuffers,
@@ -121,7 +121,7 @@ pub(crate) fn parse_arrow<I: Offset, O: Offset>(
 }
 
 fn parse_arrow_batched<I: Offset, O: Offset>(
-    matcher: &DictionaryMatcher,
+    matcher: &StaticLpm,
     bytes: &[u8],
     offsets: &[I],
     batch_bytes: usize,
@@ -245,7 +245,7 @@ fn reserve_remaining_codes(
 }
 
 fn parse_arrow_batched_with<I: Offset, O: Offset, const MODE: u8>(
-    matcher: &DictionaryMatcher,
+    matcher: &StaticLpm,
     bytes: &[u8],
     offsets: &[I],
     batch_bytes: usize,
@@ -291,7 +291,7 @@ fn parse_arrow_batched_with<I: Offset, O: Offset, const MODE: u8>(
 /// Encode any [`Rows`] input. Rows are copied into a contiguous, padded
 /// buffer one batch at a time, so the lanes can read past a row end.
 pub(crate) fn parse_rows<R: Rows + ?Sized, O: Offset>(
-    matcher: &DictionaryMatcher,
+    matcher: &StaticLpm,
     rows: &R,
     buffers: &mut LaneBuffers,
     codes: &mut Vec<Token>,
@@ -308,7 +308,7 @@ pub(crate) fn parse_rows<R: Rows + ?Sized, O: Offset>(
 }
 
 fn parse_rows_batched<R: Rows + ?Sized, O: Offset>(
-    matcher: &DictionaryMatcher,
+    matcher: &StaticLpm,
     rows: &R,
     batch_bytes: usize,
     buffers: &mut LaneBuffers,
@@ -362,7 +362,7 @@ fn parse_rows_batched<R: Rows + ?Sized, O: Offset>(
 }
 
 type BatchParser<I, O> =
-    fn(&DictionaryMatcher, &[u8], &[I], &mut LaneBuffers, &mut Vec<Token>, &mut Vec<O>);
+    fn(&StaticLpm, &[u8], &[I], &mut LaneBuffers, &mut Vec<Token>, &mut Vec<O>);
 
 fn batch_parser<I: OffsetLike, O: Offset, const MODE: u8>(
     codes: usize,
@@ -378,7 +378,7 @@ fn batch_parser<I: OffsetLike, O: Offset, const MODE: u8>(
 }
 
 fn parse_rows_batched_with<R: Rows + ?Sized, O: Offset, const MODE: u8>(
-    matcher: &DictionaryMatcher,
+    matcher: &StaticLpm,
     rows: &R,
     batch_bytes: usize,
     buffers: &mut LaneBuffers,
@@ -441,7 +441,7 @@ fn parse_rows_batched_with<R: Rows + ?Sized, O: Offset, const MODE: u8>(
 
 /// Encode one batch of contiguous rows with all lanes.
 fn parse_batch<I: OffsetLike, O: Offset, const MODE: u8, const ROWS: bool>(
-    matcher: &DictionaryMatcher,
+    matcher: &StaticLpm,
     bytes: &[u8],
     offsets: &[I],
     buffers: &mut LaneBuffers,
@@ -501,7 +501,7 @@ fn parse_batch<I: OffsetLike, O: Offset, const MODE: u8, const ROWS: bool>(
 }
 
 /// Encode one batch with `K` lanes. `find_all` is
-/// [`DictionaryMatcher::find_all`] or one of its SIMD variants.
+/// [`StaticLpm::find_all`] or one of its SIMD variants.
 #[inline(always)]
 fn parse_batch_with<I: OffsetLike, O: Offset, const ROWS: bool, const K: usize>(
     find_all: impl Fn(&[usize; K], &[usize; K]) -> [(Token, usize); K],
@@ -651,13 +651,13 @@ mod tests {
     use crate::core::dictionary::{Dictionary, DictionaryView};
     use crate::search::tokenize;
     use crate::test_corpus::{
-        PROPERTY_ALPHABET, binary_strings, complete_dictionary, make_raw, mixed_length_strings,
-        random_ascii_strings, trainer_matcher, user_strings,
+        PROPERTY_ALPHABET, binary_strings, complete_dictionary, dynamic_lpm, make_raw,
+        mixed_length_strings, random_ascii_strings, user_strings,
     };
     use crate::{DEFAULT_CONFIG, Parser};
 
     /// Codes and row offsets from the one-input matcher, row by row.
-    fn reference(matcher: &DictionaryMatcher, rows: &[&[u8]]) -> (Vec<Token>, Vec<u64>) {
+    fn reference(matcher: &StaticLpm, rows: &[&[u8]]) -> (Vec<Token>, Vec<u64>) {
         let mut codes = Vec::new();
         let mut row_offsets = vec![0u64];
         for row in rows {
@@ -719,7 +719,7 @@ mod tests {
     }
 
     #[hegel::test(test_cases = 300)]
-    fn lanes_agree_with_trainer_matcher(tc: TestCase) {
+    fn lanes_agree_with_dynamic_lpm(tc: TestCase) {
         let bytes = || gs::vecs(gs::sampled_from(&PROPERTY_ALPHABET[..]));
         let extra: Vec<Vec<u8>> =
             tc.draw(gs::vecs(bytes().min_size(2).max_size(MAX_TOKEN_SIZE)).max_size(300));
@@ -738,8 +738,8 @@ mod tests {
         let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
         let dict = complete_dictionary(&extra);
         let view = dict.as_view();
-        let matcher = DictionaryMatcher::from_dictionary(view);
-        let (trainer, trainer_tokens) = trainer_matcher(view);
+        let matcher = StaticLpm::from_dictionary(view);
+        let (trainer, trainer_tokens) = dynamic_lpm(view);
 
         // Greedy parse row by row with the trainer's matcher, as token bytes.
         let mut expected: Vec<&[u8]> = Vec::new();
@@ -807,7 +807,7 @@ mod tests {
         extra.extend([vec![0; 16], vec![255; 16], b"a\0".to_vec()]);
         let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
         let dict = complete_dictionary(&extra);
-        let matcher = DictionaryMatcher::from_dictionary(dict.as_view());
+        let matcher = StaticLpm::from_dictionary(dict.as_view());
 
         // Even 16-byte matches leave at least 32 codes per row in the probe.
         let byte = tc.draw(gs::sampled_from(&PROPERTY_ALPHABET[..]));
@@ -830,7 +830,7 @@ mod tests {
     }
 
     fn check_reused_buffers<const MODE: u8>(
-        matcher: &DictionaryMatcher,
+        matcher: &StaticLpm,
         rows: &[&[u8]],
         expected: &(Vec<Token>, Vec<u64>),
         buffers: &mut LaneBuffers,
@@ -903,7 +903,7 @@ mod tests {
     #[test]
     fn single_byte_dictionary_appends_with_empty_rows_and_nonzero_offset() {
         let dict = complete_dictionary(&[]);
-        let matcher = DictionaryMatcher::from_dictionary(dict.as_view());
+        let matcher = StaticLpm::from_dictionary(dict.as_view());
         let bytes = [99, b'a', 0, 255, 88];
         let offsets = [1u32, 1, 4, 4];
         let rows: [&[u8]; 3] = [&[], &bytes[1..4], &[]];

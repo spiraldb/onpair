@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Frozen longest-prefix matcher for encoding. [`DictionaryMatcher`] is built
+//! Frozen longest-prefix matcher for encoding. [`StaticLpm`] is built
 //! from the final, sorted dictionary and overlaps several independent searches.
 
 #[cfg(target_arch = "x86_64")]
@@ -46,7 +46,7 @@ const PREFIX_SLOTS: usize = 1 << 16;
 /// comparisons throughout (see [`advance_if_le`]). A search reads one block
 /// that may miss the cache.
 #[derive(Debug, Clone)]
-pub(crate) struct DictionaryMatcher {
+pub(crate) struct StaticLpm {
     /// Token keys in dictionary order, then `u128::MAX` up to a whole block.
     blocks: Vec<KeyBlock>,
     /// First key of each block, in columns, including seven trailing pad blocks.
@@ -87,7 +87,7 @@ pub(crate) struct FlatMatcher {
     pub(crate) keys_hi: *const i64,
     /// Low 64 bits of each token key, in dictionary order.
     pub(crate) keys_lo: *const i64,
-    /// See [`DictionaryMatcher::token_bounds`].
+    /// See [`StaticLpm::token_bounds`].
     pub(crate) token_bounds: *const i64,
     /// Prefix chain of each token: base in bits 0..32, prefix lengths in bits
     /// 32..48, and the token id in bits 48..64.
@@ -185,7 +185,7 @@ impl PrefixChain {
     }
 }
 
-impl DictionaryMatcher {
+impl StaticLpm {
     /// Build a matcher from a dictionary: token at index `i` receives id `i`.
     ///
     /// Precondition: the dictionary is strictly sorted and contains every
@@ -579,7 +579,7 @@ impl DictionaryMatcher {
     }
 }
 
-/// How [`DictionaryMatcher::find_all_with`] searches.
+/// How [`StaticLpm::find_all_with`] searches.
 #[derive(Clone, Copy)]
 enum Search {
     /// Binary search to the end.
@@ -728,7 +728,7 @@ mod tests {
     use super::*;
     use crate::core::dictionary::{CompactDictionary, Dictionary};
     use crate::test_corpus::{
-        PROPERTY_ALPHABET, complete_dictionary as make_test_dictionary, trainer_matcher,
+        PROPERTY_ALPHABET, complete_dictionary as make_test_dictionary, dynamic_lpm,
     };
 
     fn id_of(dict: &CompactDictionary, token: &[u8]) -> Token {
@@ -751,7 +751,7 @@ mod tests {
 
     fn check_paths<const K: usize>(
         dict: &CompactDictionary,
-        matcher: &DictionaryMatcher,
+        matcher: &StaticLpm,
         bytes: &[u8],
         at: &[usize; K],
         win: &[usize; K],
@@ -796,7 +796,7 @@ mod tests {
         ]);
         let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
         let dict = make_test_dictionary(&extra);
-        let matcher = DictionaryMatcher::from_dictionary(dict.as_view());
+        let matcher = StaticLpm::from_dictionary(dict.as_view());
 
         let mut data: Vec<u8> = tc.draw(bytes().min_size(1).max_size(80));
         data.extend_from_slice(b"a\0\0");
@@ -830,7 +830,7 @@ mod tests {
             extra.extend((0..extra_len).map(|i| vec![b'a', i as u8]));
             let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
             let dict = make_test_dictionary(&extra);
-            let matcher = DictionaryMatcher::from_dictionary(dict.as_view());
+            let matcher = StaticLpm::from_dictionary(dict.as_view());
             let data = [0xFF; MAX_TOKEN_SIZE + 4];
             let at = std::array::from_fn::<_, { MAX_TOKEN_SIZE + 4 }, _>(|i| i);
             let win = std::array::from_fn(|i| (data.len() - i).min(MAX_TOKEN_SIZE));
@@ -846,7 +846,7 @@ mod tests {
             extra.extend((0..extra_len).map(|i| vec![b'a', i as u8]));
             let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
             let dict = make_test_dictionary(&extra);
-            let matcher = DictionaryMatcher::from_dictionary(dict.as_view());
+            let matcher = StaticLpm::from_dictionary(dict.as_view());
             let data = [0xFF; MAX_TOKEN_SIZE];
             check_paths(&dict, &matcher, &data, &[0, 0, 0], &[1, 2, MAX_TOKEN_SIZE]);
 
@@ -873,7 +873,7 @@ mod tests {
         let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
         let dict = make_test_dictionary(&extra);
         assert_eq!(dict.num_tokens(), 1 << 16);
-        let matcher = DictionaryMatcher::from_dictionary(dict.as_view());
+        let matcher = StaticLpm::from_dictionary(dict.as_view());
         assert_eq!(std::mem::size_of::<KeyBlock>(), 128);
         assert_eq!(std::mem::align_of::<KeyBlock>(), 128);
 
@@ -895,9 +895,9 @@ mod tests {
     // ── Construction ─────────────────────────────────────────────────────────
 
     #[test]
-    fn dictionary_matcher_holds_every_token() {
+    fn static_lpm_holds_every_token() {
         let d = make_test_dictionary(&[b"ab", b"abcde"]);
-        let m = DictionaryMatcher::from_dictionary(d.as_view());
+        let m = StaticLpm::from_dictionary(d.as_view());
         let view = d.as_view();
         assert_eq!(view.num_tokens(), 258);
         for i in 0..view.num_tokens() {
@@ -907,9 +907,9 @@ mod tests {
     }
 
     #[test]
-    fn dictionary_matcher_single_bytes() {
+    fn static_lpm_single_bytes() {
         let d = make_test_dictionary(&[b"ab", b"a\0"]);
-        let m = DictionaryMatcher::from_dictionary(d.as_view());
+        let m = StaticLpm::from_dictionary(d.as_view());
         for i in 0u16..=255 {
             let b = [i as u8];
             assert_eq!(m.find_longest_match(&b), (id_of(&d, &b), 1), "byte {i}");
@@ -917,9 +917,9 @@ mod tests {
     }
 
     #[test]
-    fn dictionary_matcher_multi_byte_token() {
+    fn static_lpm_multi_byte_token() {
         let d = make_test_dictionary(&[b"ab", b"abcde"]);
-        let m = DictionaryMatcher::from_dictionary(d.as_view());
+        let m = StaticLpm::from_dictionary(d.as_view());
         assert_eq!(m.find_longest_match(b"abcde"), (id_of(&d, b"abcde"), 5));
         assert_eq!(m.find_longest_match(b"abc"), (id_of(&d, b"ab"), 2));
         assert_eq!(m.find_longest_match(b"abcdX"), (id_of(&d, b"ab"), 2));
@@ -927,9 +927,9 @@ mod tests {
     }
 
     #[test]
-    fn dictionary_matcher_long_token() {
+    fn static_lpm_long_token() {
         let d = make_test_dictionary(&[b"ABCDEFGHI", b"ABCDEFGHIJKLMNOP"]);
-        let m = DictionaryMatcher::from_dictionary(d.as_view());
+        let m = StaticLpm::from_dictionary(d.as_view());
         assert_eq!(
             m.find_longest_match(b"ABCDEFGHIX"),
             (id_of(&d, b"ABCDEFGHI"), 9)
@@ -941,11 +941,11 @@ mod tests {
     }
 
     #[test]
-    fn dictionary_matcher_trailing_zero_bytes() {
+    fn static_lpm_trailing_zero_bytes() {
         // Zero-padded keys tie for these tokens; the length bound must
         // separate them.
         let d = make_test_dictionary(&[b"ab", b"ab\0", b"ab\0\0x"]);
-        let m = DictionaryMatcher::from_dictionary(d.as_view());
+        let m = StaticLpm::from_dictionary(d.as_view());
         assert_eq!(m.find_longest_match(b"ab"), (id_of(&d, b"ab"), 2));
         assert_eq!(m.find_longest_match(b"ab\0"), (id_of(&d, b"ab\0"), 3));
         assert_eq!(m.find_longest_match(b"ab\0\0"), (id_of(&d, b"ab\0"), 3));
@@ -954,7 +954,7 @@ mod tests {
     }
 
     #[test]
-    fn dictionary_matcher_all_ff_window() {
+    fn static_lpm_all_ff_window() {
         // A window of 16 `0xFF` bytes has the same key as the pads after the
         // last token. The token counts leave the last block part empty.
         for extra in [
@@ -963,7 +963,7 @@ mod tests {
         ] {
             let d = make_test_dictionary(extra);
             assert_ne!(d.num_tokens() % BLOCK_KEYS, 0);
-            let m = DictionaryMatcher::from_dictionary(d.as_view());
+            let m = StaticLpm::from_dictionary(d.as_view());
             for len in 1..=MAX_TOKEN_SIZE + 4 {
                 let data = vec![0xFF; len];
                 assert_eq!(
@@ -976,12 +976,12 @@ mod tests {
     }
 
     #[test]
-    fn dictionary_matcher_ignores_bytes_past_window() {
+    fn static_lpm_ignores_bytes_past_window() {
         // The key holds the bytes after a short window too. They extend
         // tokens that are longer than the window, and that must not change
         // the match.
         let d = make_test_dictionary(&[b"ab", b"abc", b"abcd", b"b\xFF", b"\xFF\xFF"]);
-        let m = DictionaryMatcher::from_dictionary(d.as_view());
+        let m = StaticLpm::from_dictionary(d.as_view());
         for (data, win) in [
             (&b"abcd"[..], 1),
             (b"abcd", 2),
@@ -1000,7 +1000,7 @@ mod tests {
     }
 
     #[hegel::test(test_cases = 500)]
-    fn dictionary_matcher_agrees_with_trainer_matcher(tc: TestCase) {
+    fn static_lpm_agrees_with_dynamic_lpm(tc: TestCase) {
         let bytes = || gs::vecs(gs::sampled_from(&PROPERTY_ALPHABET[..]));
         let extra: Vec<Vec<u8>> =
             tc.draw(gs::vecs(bytes().min_size(2).max_size(MAX_TOKEN_SIZE)).max_size(300));
@@ -1025,8 +1025,8 @@ mod tests {
         let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
         let d = make_test_dictionary(&extra);
         let view = d.as_view();
-        let m = DictionaryMatcher::from_dictionary(view);
-        let (trainer, trainer_tokens) = trainer_matcher(view);
+        let m = StaticLpm::from_dictionary(view);
+        let (trainer, trainer_tokens) = dynamic_lpm(view);
 
         // The window is the first `win` bytes; the bytes after it are in
         // `data` too, so the key holds them.
@@ -1040,7 +1040,7 @@ mod tests {
     }
 
     #[test]
-    fn dictionary_matcher_agrees_with_brute_force() {
+    fn static_lpm_agrees_with_brute_force() {
         use rand::rngs::StdRng;
         use rand::{RngExt, SeedableRng};
 
@@ -1061,7 +1061,7 @@ mod tests {
             .collect();
         let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
         let d = make_test_dictionary(&extra);
-        let m = DictionaryMatcher::from_dictionary(d.as_view());
+        let m = StaticLpm::from_dictionary(d.as_view());
 
         for _ in 0..20_000 {
             let len = rng.random_range(1..=MAX_TOKEN_SIZE + 4);

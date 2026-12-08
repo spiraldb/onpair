@@ -13,7 +13,7 @@ use rand::SeedableRng;
 
 use crate::core::dictionary::{CompactDictionary, CompactDictionaryView, DictionaryView, pad_raw};
 use crate::core::types::{MAX_TOKEN_SIZE, Token};
-use crate::encoding::lpm::LongestPrefixMatcher;
+use crate::encoding::lpm::DynamicLpm;
 use crate::{Column, ColumnView, DEFAULT_CONFIG, compress};
 
 /// Bytes for property tests. Few distinct bytes make shared prefixes and
@@ -40,10 +40,8 @@ pub(crate) fn complete_dictionary(extra: &[&[u8]]) -> CompactDictionary {
 
 /// The matcher the trainer uses, holding the tokens of `dict`, and the bytes
 /// of each of its token ids. Its ids differ from the dictionary ids.
-pub(crate) fn trainer_matcher(
-    dict: CompactDictionaryView<'_>,
-) -> (LongestPrefixMatcher, Vec<Vec<u8>>) {
-    let mut matcher = LongestPrefixMatcher::new();
+pub(crate) fn dynamic_lpm(dict: CompactDictionaryView<'_>) -> (DynamicLpm, Vec<Vec<u8>>) {
+    let mut matcher = DynamicLpm::new();
     let mut tokens: Vec<Vec<u8>> = (0u16..=255).map(|b| vec![b as u8]).collect();
     for id in 0..dict.num_tokens() {
         let token = dict.token(id as Token);
