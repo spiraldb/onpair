@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   slices of the input, with `k` sized to the sample budget. It takes O(sample
   rows) time and memory instead of a shuffle over every row id. Dictionaries
   differ from earlier versions for the same seed.
+- Training copies its sample through a 64 KiB buffer instead of copying the
+  whole sample before scanning it, and stops copying when training stops. Rows
+  of 64 KiB or more are scanned in place. Peak training memory drops by the
+  size of the former copy: the sample (up to 16 MiB at 12 bits and 256 MiB at
+  16 bits with the default cap) plus 8 bytes per sampled row. Dictionaries are
+  unchanged.
 - `rand` is no longer a dependency. Sampling used `rand`'s `StdRng`, a
   cryptographic generator (ChaCha12) whose output `rand` does not guarantee
   across versions or platforms. It now uses a built-in, non-cryptographic
