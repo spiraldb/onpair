@@ -157,6 +157,14 @@ impl OffsetLike for usize {
     }
 }
 
+// A trained `Parser` can be shared between threads and parse in parallel. Its
+// fields are plain data; this stops compiling if a type moved into it ever
+// holds a raw pointer or other non-thread-safe state.
+const _: () = {
+    const fn shareable<T: Send + Sync>() {}
+    shareable::<Parser>();
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

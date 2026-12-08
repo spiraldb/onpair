@@ -727,9 +727,8 @@ mod tests {
 
     use super::*;
     use crate::core::dictionary::{CompactDictionary, Dictionary};
-    use crate::test_corpus::{
-        PROPERTY_ALPHABET, complete_dictionary as make_test_dictionary, dynamic_lpm,
-    };
+    use crate::encoding::lpm::dynamic_lpm;
+    use crate::test_corpus::{PROPERTY_ALPHABET, complete_dictionary as make_test_dictionary};
 
     fn id_of(dict: &CompactDictionary, token: &[u8]) -> Token {
         let view = dict.as_view();
