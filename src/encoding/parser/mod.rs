@@ -168,48 +168,29 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::dictionary::{
-        CompactDictionary, CompactDictionaryView, Dictionary, DictionaryView,
-    };
-    use crate::encoding::trainer::{ThresholdSpec, TrainingConfig, train};
+    use crate::core::dictionary::{CompactDictionaryView, Dictionary, DictionaryView};
+    use crate::encoding::trainer::{TrainingConfig, train};
     use crate::{DEFAULT_CONFIG, MaxDictBits};
 
-    fn encode_strings<O: Offset>(
-        bytes: &[u8],
-        offsets: &[O],
-        lpm: &StaticLpm,
-    ) -> (Vec<Token>, Vec<O>) {
-        let rows = ArrowRows::new(bytes, offsets);
-        let mut codes = Vec::new();
-        let mut row_offsets = vec![O::from_usize(0)];
-        for i in 0..rows.num_rows() {
-            let row = rows.row(i);
-            let mut pos = 0;
-            while pos < row.len() {
-                let (tok, mlen) = lpm.find_longest_match(&row[pos..]);
-                codes.push(tok);
-                pos += mlen;
-            }
-            row_offsets.push(O::from_usize(codes.len()));
-        }
-        (codes, row_offsets)
-    }
-
     use crate::test_corpus::{
-        alternating_strings as make_alternating_strings, binary_strings as make_binary_strings,
-        homogeneous_strings as make_homogeneous_strings, make_raw,
-        mixed_length_strings as make_mixed_length_strings,
+        Raw, alternating_strings as make_alternating_strings,
+        binary_strings as make_binary_strings, homogeneous_strings as make_homogeneous_strings,
+        make_raw, mixed_length_strings as make_mixed_length_strings,
         random_ascii_strings as make_random_strings, user_strings as make_user_strings,
     };
 
-    fn make_base_dict() -> CompactDictionary {
-        let mut bytes = Vec::new();
-        let mut offsets = vec![0u32];
-        for i in 0u16..=255 {
-            bytes.push(i as u8);
-            offsets.push(bytes.len() as u32);
-        }
-        CompactDictionary::from_raw(bytes, offsets)
+    /// A parser trained on `raw` with a fixed threshold of 2.
+    fn trained_parser(raw: &Raw, max_dict_bits: u8) -> Parser {
+        let cfg = TrainingConfig {
+            max_dict_bits,
+            ..TrainingConfig::fixed(2)
+        };
+        Parser::new(train(&ArrowRows::new(&raw.data, &raw.offsets), &cfg))
+    }
+
+    /// A parser holding only the 256 single-byte tokens: trained on no rows.
+    fn base_parser() -> Parser {
+        trained_parser(&make_raw::<&[u8]>(&[]), 16)
     }
 
     /// Decode the whole flat code stream against `dict`.
@@ -237,46 +218,39 @@ mod tests {
         out
     }
 
-    fn roundtrip_all<S: AsRef<[u8]>>(strings: &[S], max_dict_bits: u8, seed: u64) -> bool {
+    fn roundtrip_all<S: AsRef<[u8]>>(strings: &[S], max_dict_bits: u8) -> bool {
         if strings.is_empty() {
             return true;
         }
         let raw = make_raw(strings);
-        let cfg = TrainingConfig {
-            max_dict_bits,
-            threshold: ThresholdSpec::Fixed(2),
-            seed: Some(seed),
-        };
-        let parser = Parser::new(train(&ArrowRows::new(&raw.data, &raw.offsets), &cfg));
-        let (codes, _) = encode_strings(&raw.data, &raw.offsets, &parser.lpm);
-        decode_all(&codes, parser.dict.as_view()) == raw.data
+        let column = trained_parser(&raw, max_dict_bits)
+            .parse(&raw.data, &raw.offsets)
+            .unwrap();
+        decode_all(&column.codes, column.dict.as_view()) == raw.data
     }
 
     const WIDTHS: &[u8] = &[9, 10, 11, 12, 13, 14, 15, 16];
 
     #[test]
     fn zero_strings_produces_no_codes() {
-        let lpm = StaticLpm::from_dictionary(make_base_dict().as_view());
-        let (codes, row_offsets) = encode_strings::<u32>(&[], &[0], &lpm);
-        assert!(codes.is_empty());
-        assert_eq!(row_offsets, vec![0u32]);
+        let column: Column<u32> = base_parser().parse(&[], &[0]).unwrap();
+        assert!(column.codes.is_empty());
+        assert_eq!(column.row_offsets, vec![0u32]);
     }
 
     #[test]
     fn single_empty_string_produces_no_codes() {
-        let lpm = StaticLpm::from_dictionary(make_base_dict().as_view());
-        let (codes, row_offsets) = encode_strings::<u32>(&[], &[0, 0], &lpm);
-        assert!(codes.is_empty());
-        assert_eq!(row_offsets, vec![0u32, 0]);
+        let column: Column<u32> = base_parser().parse(&[], &[0, 0]).unwrap();
+        assert!(column.codes.is_empty());
+        assert_eq!(column.row_offsets, vec![0u32, 0]);
     }
 
     #[test]
     fn row_offsets_delimit_each_row() {
-        let lpm = StaticLpm::from_dictionary(make_base_dict().as_view());
-        let d = make_base_dict();
         let strings: &[&[u8]] = &[b"alpha", b"", b"beta beta", b"gamma"];
         let raw = make_raw(strings);
-        let (codes, row_offsets) = encode_strings(&raw.data, &raw.offsets, &lpm);
+        let column = base_parser().parse(&raw.data, &raw.offsets).unwrap();
+        let (codes, row_offsets) = (&column.codes, &column.row_offsets);
 
         assert_eq!(row_offsets.len(), strings.len() + 1);
         assert_eq!(row_offsets[0], 0);
@@ -285,31 +259,28 @@ mod tests {
             assert!(w[1] >= w[0], "row_offsets must be monotonic");
         }
         for (i, s) in strings.iter().enumerate() {
-            assert_eq!(decode_row(&codes, &row_offsets, d.as_view(), i), *s);
+            assert_eq!(decode_row(codes, row_offsets, column.dict.as_view(), i), *s);
         }
     }
 
     #[test]
     fn base_tokens_single_known_string() {
-        let lpm = StaticLpm::from_dictionary(make_base_dict().as_view());
-        let d = make_base_dict();
         let raw = make_raw(&["Hello, World!"]);
-        let (codes, _) = encode_strings(&raw.data, &raw.offsets, &lpm);
-        assert_eq!(decode_all(&codes, d.as_view()), b"Hello, World!");
+        let column = base_parser().parse(&raw.data, &raw.offsets).unwrap();
+        assert_eq!(
+            decode_all(&column.codes, column.dict.as_view()),
+            b"Hello, World!"
+        );
     }
 
     #[test]
-    fn trained_lpm_produces_multi_byte_tokens() {
+    fn trained_parser_uses_multi_byte_tokens() {
         let raw = make_raw(&make_homogeneous_strings(50, 40, b'a'));
-        let cfg = TrainingConfig {
-            max_dict_bits: 16,
-            threshold: ThresholdSpec::Fixed(2),
-            seed: Some(42),
-        };
-        let parser = Parser::new(train(&ArrowRows::new(&raw.data, &raw.offsets), &cfg));
-        let (codes, _) = encode_strings(&raw.data, &raw.offsets, &parser.lpm);
+        let column = trained_parser(&raw, 16)
+            .parse(&raw.data, &raw.offsets)
+            .unwrap();
         assert!(
-            codes.len() < raw.data.len(),
+            column.codes.len() < raw.data.len(),
             "parser did not use multi-byte tokens"
         );
     }
@@ -359,39 +330,35 @@ mod tests {
     #[test]
     fn roundtrip_user_strings() {
         for &bits in WIDTHS {
-            assert!(roundtrip_all(&make_user_strings(50), bits, 42));
+            assert!(roundtrip_all(&make_user_strings(50), bits));
         }
     }
 
     #[test]
     fn roundtrip_random_ascii_strings() {
         for &bits in WIDTHS {
-            assert!(roundtrip_all(&make_random_strings(60, 50, 1337), bits, 42));
+            assert!(roundtrip_all(&make_random_strings(60, 50, 1337), bits));
         }
     }
 
     #[test]
     fn roundtrip_binary_strings_with_nul_bytes() {
         for &bits in WIDTHS {
-            assert!(roundtrip_all(&make_binary_strings(40, 30, 777), bits, 42));
+            assert!(roundtrip_all(&make_binary_strings(40, 30, 777), bits));
         }
     }
 
     #[test]
     fn roundtrip_homogeneous_strings() {
         for &bits in WIDTHS {
-            assert!(roundtrip_all(
-                &make_homogeneous_strings(30, 40, b'a'),
-                bits,
-                42
-            ));
+            assert!(roundtrip_all(&make_homogeneous_strings(30, 40, b'a'), bits));
         }
     }
 
     #[test]
     fn roundtrip_alternating_strings() {
         for &bits in WIDTHS {
-            assert!(roundtrip_all(&make_alternating_strings(30, 40), bits, 42));
+            assert!(roundtrip_all(&make_alternating_strings(30, 40), bits));
         }
     }
 
@@ -400,8 +367,7 @@ mod tests {
         for &bits in WIDTHS {
             assert!(roundtrip_all(
                 &make_mixed_length_strings(80, 100, 31415),
-                bits,
-                42
+                bits
             ));
         }
     }
