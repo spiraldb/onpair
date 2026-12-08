@@ -18,8 +18,8 @@
 //! probes only the remaining lengths from longest to shortest. Single bytes
 //! need no probe: their token id is the byte.
 //!
-//! [`LongestPrefixMatcher`] accepts inserts and drives training. Encoding uses
-//! [`DictionaryMatcher`](crate::encoding::lpm::DictionaryMatcher),
+//! [`DynamicLpm`] accepts inserts and drives training. Encoding uses
+//! [`StaticLpm`](crate::encoding::lpm::StaticLpm),
 //! a frozen form built from the final, sorted dictionary.
 
 use hashbrown::HashTable;
@@ -233,7 +233,7 @@ fn mask_u64(len: usize) -> u64 {
 /// holds the 256 single-byte tokens after construction, so
 /// [`find_longest_match`](Self::find_longest_match) is total.
 #[derive(Debug, Clone)]
-pub(crate) struct LongestPrefixMatcher {
+pub(crate) struct DynamicLpm {
     /// Length `2..=8` tokens keyed by `(low-len-byte u64, length)`. The id of a
     /// single-byte token is its byte, so the table does not hold them.
     short_map: ShortTable,
@@ -254,7 +254,7 @@ pub(crate) struct LongestPrefixMatcher {
     next_id: u32,
 }
 
-impl LongestPrefixMatcher {
+impl DynamicLpm {
     /// Holds the 256 single-byte tokens with ids `0..=255`.
     pub(crate) fn new() -> Self {
         Self {
@@ -383,22 +383,22 @@ impl LongestPrefixMatcher {
 mod tests {
     use super::*;
 
-    fn insert_str(lpm: &mut LongestPrefixMatcher, s: &str) -> Token {
+    fn insert_str(lpm: &mut DynamicLpm, s: &str) -> Token {
         lpm.insert(s.as_bytes())
     }
 
-    fn find_str(lpm: &LongestPrefixMatcher, s: &str) -> (Token, usize) {
+    fn find_str(lpm: &DynamicLpm, s: &str) -> (Token, usize) {
         lpm.find_longest_match(s.as_bytes())
     }
 
     #[test]
     fn default_constructor_size_is_256() {
-        assert_eq!(LongestPrefixMatcher::new().size(), 256);
+        assert_eq!(DynamicLpm::new().size(), 256);
     }
 
     #[test]
     fn all_single_bytes_found_after_construction() {
-        let lpm = LongestPrefixMatcher::new();
+        let lpm = DynamicLpm::new();
         for i in 0u16..=255 {
             let b = [i as u8];
             let (tok, len) = lpm.find_longest_match(&b);
@@ -411,13 +411,13 @@ mod tests {
 
     #[test]
     fn first_insert_returns_id_256() {
-        let mut lpm = LongestPrefixMatcher::new();
+        let mut lpm = DynamicLpm::new();
         assert_eq!(insert_str(&mut lpm, "ab"), 256);
     }
 
     #[test]
     fn subsequent_inserts_increment_id() {
-        let mut lpm = LongestPrefixMatcher::new();
+        let mut lpm = DynamicLpm::new();
         assert_eq!(insert_str(&mut lpm, "ab"), 256);
         assert_eq!(insert_str(&mut lpm, "cd"), 257);
         assert_eq!(insert_str(&mut lpm, "ef"), 258);
@@ -425,7 +425,7 @@ mod tests {
 
     #[test]
     fn exactly_eight_bytes_short_store() {
-        let mut lpm = LongestPrefixMatcher::new();
+        let mut lpm = DynamicLpm::new();
         let id = insert_str(&mut lpm, "12345678");
         let (tok, len) = find_str(&lpm, "12345678");
         assert_eq!((tok, len), (id, 8));
@@ -433,7 +433,7 @@ mod tests {
 
     #[test]
     fn exactly_nine_bytes_long_store() {
-        let mut lpm = LongestPrefixMatcher::new();
+        let mut lpm = DynamicLpm::new();
         let id = insert_str(&mut lpm, "123456789");
         let (tok, len) = find_str(&lpm, "123456789X");
         assert_eq!((tok, len), (id, 9));
@@ -441,7 +441,7 @@ mod tests {
 
     #[test]
     fn max_token_size_insert_and_find() {
-        let mut lpm = LongestPrefixMatcher::new();
+        let mut lpm = DynamicLpm::new();
         let pat = "0123456789abcdef";
         assert_eq!(pat.len(), MAX_TOKEN_SIZE);
         let id = lpm.insert(pat.as_bytes());
@@ -453,7 +453,7 @@ mod tests {
 
     #[test]
     fn longest_match_wins_over_shorter() {
-        let mut lpm = LongestPrefixMatcher::new();
+        let mut lpm = DynamicLpm::new();
         insert_str(&mut lpm, "abc");
         let long_id = insert_str(&mut lpm, "abcdefghi");
         let (tok, len) = find_str(&lpm, "abcdefghi");
@@ -462,7 +462,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_shorter_if_long_not_present() {
-        let mut lpm = LongestPrefixMatcher::new();
+        let mut lpm = DynamicLpm::new();
         let short_id = insert_str(&mut lpm, "abc");
         let (tok, len) = find_str(&lpm, "abcdef");
         assert_eq!((tok, len), (short_id, 3));
@@ -470,7 +470,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_single_byte() {
-        let mut lpm = LongestPrefixMatcher::new();
+        let mut lpm = DynamicLpm::new();
         insert_str(&mut lpm, "XY");
         let (tok, len) = find_str(&lpm, "XZ");
         assert_eq!((tok, len), (b'X' as Token, 1));
@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn nine_byte_beats_eight_byte() {
-        let mut lpm = LongestPrefixMatcher::new();
+        let mut lpm = DynamicLpm::new();
         insert_str(&mut lpm, "ABCDEFGH");
         let id9 = insert_str(&mut lpm, "ABCDEFGHI");
         let (tok, len) = find_str(&lpm, "ABCDEFGHIJ");
@@ -487,7 +487,7 @@ mod tests {
 
     #[test]
     fn multiple_tokens_same_long_prefix() {
-        let mut lpm = LongestPrefixMatcher::new();
+        let mut lpm = DynamicLpm::new();
         let id1 = insert_str(&mut lpm, "ABCDEFGHX");
         let id2 = insert_str(&mut lpm, "ABCDEFGHYZ");
         assert_eq!(find_str(&lpm, "ABCDEFGHX__"), (id1, 9));
@@ -496,7 +496,7 @@ mod tests {
 
     #[test]
     fn binary_all_zeros_long_sequence() {
-        let mut lpm = LongestPrefixMatcher::new();
+        let mut lpm = DynamicLpm::new();
         let data = [0u8; 10];
         let id = lpm.insert(&data);
         assert_eq!(lpm.find_longest_match(&data), (id, 10));
@@ -506,7 +506,7 @@ mod tests {
 
     #[test]
     fn all_tokens_findable_with_shared_long_prefix() {
-        let mut lpm = LongestPrefixMatcher::new();
+        let mut lpm = DynamicLpm::new();
         let prefix = vec![b'X'; 8];
         let mut inserted = Vec::with_capacity(130);
         for i in 0..130u32 {
@@ -525,7 +525,7 @@ mod tests {
 
     #[test]
     fn deep_trie_multi_level_suffix() {
-        let mut lpm = LongestPrefixMatcher::new();
+        let mut lpm = DynamicLpm::new();
         let prefix = vec![b'Z'; 8];
         let mut inserted = Vec::with_capacity(130);
         for i in 0..130u32 {
