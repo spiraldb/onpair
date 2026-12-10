@@ -13,7 +13,7 @@ use super::plan::{Plan, ThresholdPolicy};
 use super::sort::sort_tokens;
 use crate::core::dictionary::{CompactDictionary, pad_raw};
 use crate::core::types::MAX_TOKEN_SIZE;
-use crate::encoding::lpm::DynamicLpm;
+use crate::encoding::lpm::MutableLpm;
 
 #[inline(always)]
 fn hash_pair(key: u32) -> u64 {
@@ -183,7 +183,7 @@ pub(super) struct DictionaryBuilder {
     // matcher, not the dictionary, drives matching).
     dict_bytes: Vec<u8>,
     dict_offsets: Vec<u32>,
-    lpm: DynamicLpm,
+    lpm: MutableLpm,
     threshold: u8,
     adaptive: Option<AdaptiveThreshold>,
     meter: Meter,
@@ -201,7 +201,7 @@ impl DictionaryBuilder {
             dict_bytes.push(i as u8);
             dict_offsets.push(dict_bytes.len() as u32);
         }
-        let mut lpm = DynamicLpm::new();
+        let mut lpm = MutableLpm::new();
         lpm.reserve(dict_capacity);
 
         let (threshold, adaptive) = match plan.threshold {

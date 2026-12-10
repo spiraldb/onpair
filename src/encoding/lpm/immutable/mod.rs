@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Frozen longest-prefix matcher for parsing. [`StaticLpm`] is built once from
+//! Frozen longest-prefix matcher for parsing. [`ImmutableLpm`] is built once from
 //! the final, sorted dictionary, so a token's id is its index, and runs several
 //! independent searches in step so their memory loads overlap. On x86-64,
 //! `FlatMatcher` lends its tables to the parser's vector lanes.
@@ -48,7 +48,7 @@ const PREFIX_SLOTS: usize = 1 << 16;
 /// comparisons throughout (see [`advance_if_le`]). A search reads one block
 /// that may miss the cache.
 #[derive(Debug, Clone)]
-pub(crate) struct StaticLpm {
+pub(crate) struct ImmutableLpm {
     /// Token keys in dictionary order, then `u128::MAX` up to a whole block.
     blocks: Vec<KeyBlock>,
     /// First key of each block, in columns, including seven trailing pad blocks.
@@ -89,7 +89,7 @@ pub(crate) struct FlatMatcher {
     pub(crate) keys_hi: *const i64,
     /// Low 64 bits of each token key, in dictionary order.
     pub(crate) keys_lo: *const i64,
-    /// See [`StaticLpm::token_bounds`].
+    /// See [`ImmutableLpm::token_bounds`].
     pub(crate) token_bounds: *const i64,
     /// Prefix chain of each token: base in bits 0..32, prefix lengths in bits
     /// 32..48, and the token id in bits 48..64.
@@ -187,7 +187,7 @@ impl PrefixChain {
     }
 }
 
-impl StaticLpm {
+impl ImmutableLpm {
     /// Build a matcher from a dictionary: token at index `i` receives id `i`.
     ///
     /// Precondition: the dictionary is strictly sorted and contains every
@@ -581,7 +581,7 @@ impl StaticLpm {
     }
 }
 
-/// How [`StaticLpm::find_all_with`] searches.
+/// How [`ImmutableLpm::find_all_with`] searches.
 #[derive(Clone, Copy)]
 enum Search {
     /// Binary search to the end.

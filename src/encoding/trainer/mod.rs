@@ -15,7 +15,7 @@
 //!    policy, resolved once from the config and the input size;
 //! 2. [`sample`]: which rows the scan reads, and in what order;
 //! 3. [`copy`]: how their bytes reach the scan, through a 64 KiB buffer;
-//! 4. [`builder`]: the merge loop, which matches with a dynamic lpm and adds
+//! 4. [`builder`]: the merge loop, which matches with a mutable lpm and adds
 //!    frequent pairs as tokens, then sorts them ([`sort`]) and seals the
 //!    dictionary.
 
@@ -38,7 +38,7 @@ use sample::{random_seed, selected_rows, training_order};
 
 /// Train a dictionary on `rows`. It is sorted, complete (every single byte is a
 /// token) and read-padded, as
-/// [`StaticLpm::from_dictionary`](crate::encoding::lpm::StaticLpm::from_dictionary)
+/// [`ImmutableLpm::from_dictionary`](crate::encoding::lpm::ImmutableLpm::from_dictionary)
 /// requires. The caller guarantees `cfg.max_dict_bits` is in `9..=16`.
 pub(crate) fn train<R: Rows + ?Sized>(rows: &R, cfg: &TrainingConfig) -> CompactDictionary {
     let total_bytes = rows.total_bytes();
