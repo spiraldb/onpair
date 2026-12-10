@@ -6,7 +6,7 @@ use hegel::generators as gs;
 
 use super::*;
 use crate::core::dictionary::{CompactDictionary, Dictionary};
-use crate::encoding::lpm::dynamic_lpm;
+use crate::encoding::lpm::mutable_lpm;
 use crate::test_corpus::{PROPERTY_ALPHABET, complete_dictionary as make_test_dictionary};
 
 fn id_of(dict: &CompactDictionary, token: &[u8]) -> Token {
@@ -29,7 +29,7 @@ fn brute_force_match(dict: &CompactDictionary, data: &[u8]) -> (Token, usize) {
 
 fn check_paths<const K: usize>(
     dict: &CompactDictionary,
-    matcher: &StaticLpm,
+    matcher: &ImmutableLpm,
     bytes: &[u8],
     at: &[usize; K],
     win: &[usize; K],
@@ -74,7 +74,7 @@ fn scalar_and_simd_agree(tc: TestCase) {
     ]);
     let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
     let dict = make_test_dictionary(&extra);
-    let matcher = StaticLpm::from_dictionary(dict.as_view());
+    let matcher = ImmutableLpm::from_dictionary(dict.as_view());
 
     let mut data: Vec<u8> = tc.draw(bytes().min_size(1).max_size(80));
     data.extend_from_slice(b"a\0\0");
@@ -108,7 +108,7 @@ fn scalar_and_simd_match_tied_keys_and_ff_pads() {
         extra.extend((0..extra_len).map(|i| vec![b'a', i as u8]));
         let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
         let dict = make_test_dictionary(&extra);
-        let matcher = StaticLpm::from_dictionary(dict.as_view());
+        let matcher = ImmutableLpm::from_dictionary(dict.as_view());
         let data = [0xFF; MAX_TOKEN_SIZE + 4];
         let at = std::array::from_fn::<_, { MAX_TOKEN_SIZE + 4 }, _>(|i| i);
         let win = std::array::from_fn(|i| (data.len() - i).min(MAX_TOKEN_SIZE));
@@ -124,7 +124,7 @@ fn sample_padding_preserves_short_ff_chain() {
         extra.extend((0..extra_len).map(|i| vec![b'a', i as u8]));
         let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
         let dict = make_test_dictionary(&extra);
-        let matcher = StaticLpm::from_dictionary(dict.as_view());
+        let matcher = ImmutableLpm::from_dictionary(dict.as_view());
         let data = [0xFF; MAX_TOKEN_SIZE];
         check_paths(&dict, &matcher, &data, &[0, 0, 0], &[1, 2, MAX_TOKEN_SIZE]);
 
@@ -151,7 +151,7 @@ fn sample_rank_handles_full_dictionary_and_large_prefix_range() {
     let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
     let dict = make_test_dictionary(&extra);
     assert_eq!(dict.num_tokens(), 1 << 16);
-    let matcher = StaticLpm::from_dictionary(dict.as_view());
+    let matcher = ImmutableLpm::from_dictionary(dict.as_view());
     assert_eq!(std::mem::size_of::<KeyBlock>(), 128);
     assert_eq!(std::mem::align_of::<KeyBlock>(), 128);
 
@@ -173,9 +173,9 @@ fn sample_rank_handles_full_dictionary_and_large_prefix_range() {
 // ── Construction ─────────────────────────────────────────────────────────
 
 #[test]
-fn static_lpm_holds_every_token() {
+fn immutable_lpm_holds_every_token() {
     let d = make_test_dictionary(&[b"ab", b"abcde"]);
-    let m = StaticLpm::from_dictionary(d.as_view());
+    let m = ImmutableLpm::from_dictionary(d.as_view());
     let view = d.as_view();
     assert_eq!(view.num_tokens(), 258);
     for i in 0..view.num_tokens() {
@@ -185,9 +185,9 @@ fn static_lpm_holds_every_token() {
 }
 
 #[test]
-fn static_lpm_single_bytes() {
+fn immutable_lpm_single_bytes() {
     let d = make_test_dictionary(&[b"ab", b"a\0"]);
-    let m = StaticLpm::from_dictionary(d.as_view());
+    let m = ImmutableLpm::from_dictionary(d.as_view());
     for i in 0u16..=255 {
         let b = [i as u8];
         assert_eq!(m.find_longest_match(&b), (id_of(&d, &b), 1), "byte {i}");
@@ -195,9 +195,9 @@ fn static_lpm_single_bytes() {
 }
 
 #[test]
-fn static_lpm_multi_byte_token() {
+fn immutable_lpm_multi_byte_token() {
     let d = make_test_dictionary(&[b"ab", b"abcde"]);
-    let m = StaticLpm::from_dictionary(d.as_view());
+    let m = ImmutableLpm::from_dictionary(d.as_view());
     assert_eq!(m.find_longest_match(b"abcde"), (id_of(&d, b"abcde"), 5));
     assert_eq!(m.find_longest_match(b"abc"), (id_of(&d, b"ab"), 2));
     assert_eq!(m.find_longest_match(b"abcdX"), (id_of(&d, b"ab"), 2));
@@ -205,9 +205,9 @@ fn static_lpm_multi_byte_token() {
 }
 
 #[test]
-fn static_lpm_long_token() {
+fn immutable_lpm_long_token() {
     let d = make_test_dictionary(&[b"ABCDEFGHI", b"ABCDEFGHIJKLMNOP"]);
-    let m = StaticLpm::from_dictionary(d.as_view());
+    let m = ImmutableLpm::from_dictionary(d.as_view());
     assert_eq!(
         m.find_longest_match(b"ABCDEFGHIX"),
         (id_of(&d, b"ABCDEFGHI"), 9)
@@ -219,11 +219,11 @@ fn static_lpm_long_token() {
 }
 
 #[test]
-fn static_lpm_trailing_zero_bytes() {
+fn immutable_lpm_trailing_zero_bytes() {
     // Zero-padded keys tie for these tokens; the length bound must
     // separate them.
     let d = make_test_dictionary(&[b"ab", b"ab\0", b"ab\0\0x"]);
-    let m = StaticLpm::from_dictionary(d.as_view());
+    let m = ImmutableLpm::from_dictionary(d.as_view());
     assert_eq!(m.find_longest_match(b"ab"), (id_of(&d, b"ab"), 2));
     assert_eq!(m.find_longest_match(b"ab\0"), (id_of(&d, b"ab\0"), 3));
     assert_eq!(m.find_longest_match(b"ab\0\0"), (id_of(&d, b"ab\0"), 3));
@@ -232,7 +232,7 @@ fn static_lpm_trailing_zero_bytes() {
 }
 
 #[test]
-fn static_lpm_all_ff_window() {
+fn immutable_lpm_all_ff_window() {
     // A window of 16 `0xFF` bytes has the same key as the pads after the
     // last token. The token counts leave the last block part empty.
     for extra in [
@@ -241,7 +241,7 @@ fn static_lpm_all_ff_window() {
     ] {
         let d = make_test_dictionary(extra);
         assert_ne!(d.num_tokens() % BLOCK_KEYS, 0);
-        let m = StaticLpm::from_dictionary(d.as_view());
+        let m = ImmutableLpm::from_dictionary(d.as_view());
         for len in 1..=MAX_TOKEN_SIZE + 4 {
             let data = vec![0xFF; len];
             assert_eq!(
@@ -254,12 +254,12 @@ fn static_lpm_all_ff_window() {
 }
 
 #[test]
-fn static_lpm_ignores_bytes_past_window() {
+fn immutable_lpm_ignores_bytes_past_window() {
     // The key holds the bytes after a short window too. They extend
     // tokens that are longer than the window, and that must not change
     // the match.
     let d = make_test_dictionary(&[b"ab", b"abc", b"abcd", b"b\xFF", b"\xFF\xFF"]);
-    let m = StaticLpm::from_dictionary(d.as_view());
+    let m = ImmutableLpm::from_dictionary(d.as_view());
     for (data, win) in [
         (&b"abcd"[..], 1),
         (b"abcd", 2),
@@ -278,7 +278,7 @@ fn static_lpm_ignores_bytes_past_window() {
 }
 
 #[hegel::test(test_cases = 500)]
-fn static_lpm_agrees_with_dynamic_lpm(tc: TestCase) {
+fn immutable_lpm_agrees_with_mutable_lpm(tc: TestCase) {
     let bytes = || gs::vecs(gs::sampled_from(&PROPERTY_ALPHABET[..]));
     let extra: Vec<Vec<u8>> =
         tc.draw(gs::vecs(bytes().min_size(2).max_size(MAX_TOKEN_SIZE)).max_size(300));
@@ -303,8 +303,8 @@ fn static_lpm_agrees_with_dynamic_lpm(tc: TestCase) {
     let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
     let d = make_test_dictionary(&extra);
     let view = d.as_view();
-    let m = StaticLpm::from_dictionary(view);
-    let (trainer, trainer_tokens) = dynamic_lpm(view);
+    let m = ImmutableLpm::from_dictionary(view);
+    let (trainer, trainer_tokens) = mutable_lpm(view);
 
     // The window is the first `win` bytes; the bytes after it are in
     // `data` too, so the key holds them.
@@ -318,7 +318,7 @@ fn static_lpm_agrees_with_dynamic_lpm(tc: TestCase) {
 }
 
 #[test]
-fn static_lpm_agrees_with_brute_force() {
+fn immutable_lpm_agrees_with_brute_force() {
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
 
@@ -339,7 +339,7 @@ fn static_lpm_agrees_with_brute_force() {
         .collect();
     let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
     let d = make_test_dictionary(&extra);
-    let m = StaticLpm::from_dictionary(d.as_view());
+    let m = ImmutableLpm::from_dictionary(d.as_view());
 
     for _ in 0..20_000 {
         let len = rng.random_range(1..=MAX_TOKEN_SIZE + 4);
@@ -361,7 +361,7 @@ fn check<const K: usize>(
 ) {
     check_paths(
         dict,
-        &StaticLpm::from_dictionary(dict.as_view()),
+        &ImmutableLpm::from_dictionary(dict.as_view()),
         bytes,
         at,
         win,

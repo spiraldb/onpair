@@ -11,7 +11,7 @@
 //!
 //! A search finds `q`, the last token whose key is `<=` the window key, by a
 //! binary search over the token keys of the window's 2-byte prefix range. The
-//! rest follows [`StaticLpm`]: the common prefix of `q` and the window
+//! rest follows [`ImmutableLpm`]: the common prefix of `q` and the window
 //! bounds the length, and the prefix chain of `q` gives the token.
 //!
 //! Rows rarely end, so row completion is a scalar step that runs only when a
@@ -45,7 +45,7 @@ use fearless_simd::x86::{Avx2, Avx512};
 use super::OffsetLike;
 use crate::core::offset::Offset;
 use crate::core::types::{MAX_TOKEN_SIZE, Token};
-use crate::encoding::lpm::{FlatMatcher, StaticLpm};
+use crate::encoding::lpm::{FlatMatcher, ImmutableLpm};
 
 /// Lanes per AVX-512 vector.
 const WIDTH: usize = 8;
@@ -308,7 +308,7 @@ struct Lanes {
 /// read a window there too.
 pub(crate) unsafe fn parse_batch<I: OffsetLike, O: Offset>(
     kernel: Kernel,
-    matcher: &StaticLpm,
+    matcher: &ImmutableLpm,
     bytes: &[u8],
     offsets: &[I],
     buffers: &mut VectorBuffers,
@@ -463,7 +463,7 @@ unsafe fn run<I: OffsetLike>(
             std::array::from_fn(|g| (lanes.active >> (g * WIDTH)) as __mmask8);
 
         // Window keys and their 2-byte prefix ranges. Bytes past the window
-        // belong to the key: see `StaticLpm::find_all`.
+        // belong to the key: see `ImmutableLpm::find_all`.
         for g in 0..GROUPS {
             let m = active[g];
             // SAFETY: an active lane reads 16 bytes at a position before its
@@ -850,7 +850,7 @@ unsafe fn run_avx2<I: OffsetLike>(
 /// stall 32 wide gather lanes.
 fn finish_stragglers<I: OffsetLike>(
     kernel: Kernel,
-    matcher: &StaticLpm,
+    matcher: &ImmutableLpm,
     bytes: &[u8],
     offsets: &[I],
     buffers: &mut VectorBuffers,

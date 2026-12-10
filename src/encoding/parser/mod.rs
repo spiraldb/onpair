@@ -3,7 +3,7 @@
 
 //! Parsing: a trained dictionary and rows in, a [`Column`] of codes out.
 //!
-//! [`Parser`] holds the dictionary and a [`StaticLpm`] built from it;
+//! [`Parser`] holds the dictionary and a [`ImmutableLpm`] built from it;
 //! [`Parser::train`] runs the trainer first. Each row is encoded greedily:
 //! every code is the longest token that prefixes the rest of the row. The work
 //! is done by:
@@ -17,7 +17,7 @@ use crate::core::dictionary::{CompactDictionary, Dictionary};
 use crate::core::offset::Offset;
 use crate::core::types::Token;
 use crate::encoding::config::{Config, Error};
-use crate::encoding::lpm::StaticLpm;
+use crate::encoding::lpm::ImmutableLpm;
 use crate::encoding::rows::{ArrowRows, Rows, validate_offsets};
 use crate::encoding::trainer::{TrainingConfig, train};
 
@@ -42,7 +42,7 @@ pub struct Parser {
     /// replacing it makes the codes refer to the wrong tokens.
     pub dict: CompactDictionary,
     /// Finds the longest token at each position of a row; built from `dict`.
-    pub(crate) lpm: StaticLpm,
+    pub(crate) lpm: ImmutableLpm,
 }
 
 impl Parser {
@@ -74,7 +74,7 @@ impl Parser {
     /// Pair a trained dictionary (sorted, complete and read-padded, as
     /// [`train`] returns it) with the matcher built from it.
     fn new(dict: CompactDictionary) -> Self {
-        let lpm = StaticLpm::from_dictionary(dict.as_view());
+        let lpm = ImmutableLpm::from_dictionary(dict.as_view());
         Self { dict, lpm }
     }
 
