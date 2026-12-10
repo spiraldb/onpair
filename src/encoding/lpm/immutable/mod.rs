@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Frozen longest-prefix matcher for encoding. [`DictionaryMatcher`] is built
-//! from the final, sorted dictionary and overlaps several independent searches.
+//! Frozen longest-prefix matcher for parsing. [`ImmutableLpm`] is built once from
+//! the final, sorted dictionary, so a token's id is its index, and runs several
+//! independent searches in step so their memory loads overlap. On x86-64,
+//! `FlatMatcher` lends its tables to the parser's vector lanes.
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
@@ -46,7 +48,7 @@ const PREFIX_SLOTS: usize = 1 << 16;
 /// comparisons throughout (see [`advance_if_le`]). A search reads one block
 /// that may miss the cache.
 #[derive(Debug, Clone)]
-pub(crate) struct DictionaryMatcher {
+pub(crate) struct ImmutableLpm {
     /// Token keys in dictionary order, then `u128::MAX` up to a whole block.
     blocks: Vec<KeyBlock>,
     /// First key of each block, in columns, including seven trailing pad blocks.
@@ -87,7 +89,7 @@ pub(crate) struct FlatMatcher {
     pub(crate) keys_hi: *const i64,
     /// Low 64 bits of each token key, in dictionary order.
     pub(crate) keys_lo: *const i64,
-    /// See [`DictionaryMatcher::token_bounds`].
+    /// See [`ImmutableLpm::token_bounds`].
     pub(crate) token_bounds: *const i64,
     /// Prefix chain of each token: base in bits 0..32, prefix lengths in bits
     /// 32..48, and the token id in bits 48..64.
@@ -185,7 +187,7 @@ impl PrefixChain {
     }
 }
 
-impl DictionaryMatcher {
+impl ImmutableLpm {
     /// Build a matcher from a dictionary: token at index `i` receives id `i`.
     ///
     /// Precondition: the dictionary is strictly sorted and contains every
@@ -579,7 +581,7 @@ impl DictionaryMatcher {
     }
 }
 
-/// How [`DictionaryMatcher::find_all_with`] searches.
+/// How [`ImmutableLpm::find_all_with`] searches.
 #[derive(Clone, Copy)]
 enum Search {
     /// Binary search to the end.
@@ -721,360 +723,4 @@ fn window_key(bytes: &[u8], at: usize) -> u128 {
 }
 
 #[cfg(test)]
-mod tests {
-    use hegel::TestCase;
-    use hegel::generators as gs;
-
-    use super::*;
-    use crate::core::dictionary::{CompactDictionary, Dictionary};
-    use crate::test_corpus::{
-        PROPERTY_ALPHABET, complete_dictionary as make_test_dictionary, trainer_matcher,
-    };
-
-    fn id_of(dict: &CompactDictionary, token: &[u8]) -> Token {
-        let view = dict.as_view();
-        (0..view.num_tokens())
-            .find(|&i| view.token(i as Token) == token)
-            .expect("token not in dictionary") as Token
-    }
-
-    /// Longest dictionary token that is a prefix of `data`, by linear scan.
-    fn brute_force_match(dict: &CompactDictionary, data: &[u8]) -> (Token, usize) {
-        let view = dict.as_view();
-        (0..view.num_tokens())
-            .map(|i| (i as Token, view.token(i as Token)))
-            .filter(|(_, t)| data.starts_with(t))
-            .map(|(i, t)| (i, t.len()))
-            .max_by_key(|&(_, len)| len)
-            .expect("dictionary is complete")
-    }
-
-    fn check_paths<const K: usize>(
-        dict: &CompactDictionary,
-        matcher: &DictionaryMatcher,
-        bytes: &[u8],
-        at: &[usize; K],
-        win: &[usize; K],
-    ) {
-        let scalar = matcher.find_all(bytes, at, win);
-        for j in 0..K {
-            assert_eq!(
-                scalar[j],
-                brute_force_match(dict, &bytes[at[j]..at[j] + win[j]]),
-                "lane {j}, at {at:?}, win {win:?}"
-            );
-        }
-        #[cfg(target_arch = "x86_64")]
-        if let Some(avx512) = fearless_simd::Level::new().as_avx512() {
-            let simd = matcher.find_all_rank(avx512, bytes, at, win);
-            assert_eq!(simd, scalar);
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        if let Some(avx2) = fearless_simd::Level::new().as_avx2() {
-            let simd = matcher.find_all_rank_avx2(avx2, bytes, at, win);
-            assert_eq!(simd, scalar);
-        }
-    }
-
-    #[hegel::test(test_cases = 300)]
-    fn scalar_and_simd_agree(tc: TestCase) {
-        let bytes = || gs::vecs(gs::sampled_from(&PROPERTY_ALPHABET[..]));
-        let mut extra: Vec<Vec<u8>> =
-            tc.draw(gs::vecs(bytes().min_size(2).max_size(MAX_TOKEN_SIZE)).max_size(2000));
-        // Concentrate tokens under one prefix to exercise long sample searches.
-        if tc.draw(gs::booleans()) {
-            for token in &mut extra {
-                token[..2].copy_from_slice(b"ab");
-            }
-        }
-        extra.extend([
-            b"a\0".to_vec(),
-            b"a\0\0".to_vec(),
-            vec![0; MAX_TOKEN_SIZE],
-            vec![0xFF; MAX_TOKEN_SIZE],
-        ]);
-        let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
-        let dict = make_test_dictionary(&extra);
-        let matcher = DictionaryMatcher::from_dictionary(dict.as_view());
-
-        let mut data: Vec<u8> = tc.draw(bytes().min_size(1).max_size(80));
-        data.extend_from_slice(b"a\0\0");
-        data.extend_from_slice(&[0xFF; MAX_TOKEN_SIZE + 1]);
-        let random_at = tc.draw(gs::integers::<usize>().max_value(data.len() - 1));
-        let at = [
-            0,
-            random_at,
-            data.len() - 17,
-            data.len() - 16,
-            data.len() - 2,
-            data.len() - 1,
-        ];
-        let win = std::array::from_fn(|j| (data.len() - at[j]).min(MAX_TOKEN_SIZE));
-        check_paths(&dict, &matcher, &data, &at, &win);
-
-        // Every token, including tied zero-padded keys and 16-byte tokens,
-        // must be found with both full and shorter length bounds.
-        let view = dict.as_view();
-        let id = tc.draw(gs::integers::<usize>().max_value(view.num_tokens() - 1)) as Token;
-        let token = view.token(id);
-        let bound = tc.draw(gs::integers::<usize>().min_value(1).max_value(token.len()));
-        check_paths(&dict, &matcher, token, &[0, 0], &[token.len(), bound]);
-    }
-
-    #[test]
-    fn scalar_and_simd_match_tied_keys_and_ff_pads() {
-        // Cover every final-block occupancy, including an entirely padded block.
-        for extra_len in 0..BLOCK_KEYS * 2 {
-            let mut extra: Vec<Vec<u8>> = (2..=MAX_TOKEN_SIZE).map(|len| vec![0xFF; len]).collect();
-            extra.extend((0..extra_len).map(|i| vec![b'a', i as u8]));
-            let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
-            let dict = make_test_dictionary(&extra);
-            let matcher = DictionaryMatcher::from_dictionary(dict.as_view());
-            let data = [0xFF; MAX_TOKEN_SIZE + 4];
-            let at = std::array::from_fn::<_, { MAX_TOKEN_SIZE + 4 }, _>(|i| i);
-            let win = std::array::from_fn(|i| (data.len() - i).min(MAX_TOKEN_SIZE));
-            check_paths(&dict, &matcher, &data, &at, &win);
-            check_paths(&dict, &matcher, b"a\0\0", &[0, 0, 0], &[1, 2, 3]);
-        }
-    }
-
-    #[test]
-    fn sample_padding_preserves_short_ff_chain() {
-        for extra_len in 0..BLOCK_KEYS {
-            let mut extra = vec![vec![0xFF; 2], vec![0xFF, 0xFF, 0xFF, b'a']];
-            extra.extend((0..extra_len).map(|i| vec![b'a', i as u8]));
-            let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
-            let dict = make_test_dictionary(&extra);
-            let matcher = DictionaryMatcher::from_dictionary(dict.as_view());
-            let data = [0xFF; MAX_TOKEN_SIZE];
-            check_paths(&dict, &matcher, &data, &[0, 0, 0], &[1, 2, MAX_TOKEN_SIZE]);
-
-            #[cfg(target_arch = "x86_64")]
-            if let Some(avx512) = fearless_simd::Level::new().as_avx512() {
-                // Seven samples follow `last`, and every key is <= u128::MAX.
-                let last = matcher.blocks.len() - BLOCK_KEYS;
-                let rank = rank8(
-                    avx512,
-                    &matcher.samples_hi[last..last + BLOCK_KEYS],
-                    &matcher.samples_lo[last..last + BLOCK_KEYS],
-                    u128::MAX,
-                );
-                assert_eq!(rank, BLOCK_KEYS - 1);
-            }
-        }
-    }
-
-    #[test]
-    fn sample_rank_handles_full_dictionary_and_large_prefix_range() {
-        let extra: Vec<Vec<u8>> = (0..65_280u16)
-            .map(|i| vec![b'a', b'b', (i >> 8) as u8, i as u8])
-            .collect();
-        let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
-        let dict = make_test_dictionary(&extra);
-        assert_eq!(dict.num_tokens(), 1 << 16);
-        let matcher = DictionaryMatcher::from_dictionary(dict.as_view());
-        assert_eq!(std::mem::size_of::<KeyBlock>(), 128);
-        assert_eq!(std::mem::align_of::<KeyBlock>(), 128);
-
-        for suffix in [
-            0, 1, 7, 8, 9, 63, 64, 65, 255, 256, 32_767, 65_279, 65_535u16,
-        ] {
-            let data = [b'a', b'b', (suffix >> 8) as u8, suffix as u8];
-            check_paths(&dict, &matcher, &data, &[0, 0, 1, 2, 3], &[4, 2, 3, 2, 1]);
-        }
-        check_paths(
-            &dict,
-            &matcher,
-            &[0xFF; MAX_TOKEN_SIZE],
-            &[0],
-            &[MAX_TOKEN_SIZE],
-        );
-    }
-
-    // ── Construction ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn dictionary_matcher_holds_every_token() {
-        let d = make_test_dictionary(&[b"ab", b"abcde"]);
-        let m = DictionaryMatcher::from_dictionary(d.as_view());
-        let view = d.as_view();
-        assert_eq!(view.num_tokens(), 258);
-        for i in 0..view.num_tokens() {
-            let token = view.token(i as Token);
-            assert_eq!(m.find_longest_match(token), (i as Token, token.len()));
-        }
-    }
-
-    #[test]
-    fn dictionary_matcher_single_bytes() {
-        let d = make_test_dictionary(&[b"ab", b"a\0"]);
-        let m = DictionaryMatcher::from_dictionary(d.as_view());
-        for i in 0u16..=255 {
-            let b = [i as u8];
-            assert_eq!(m.find_longest_match(&b), (id_of(&d, &b), 1), "byte {i}");
-        }
-    }
-
-    #[test]
-    fn dictionary_matcher_multi_byte_token() {
-        let d = make_test_dictionary(&[b"ab", b"abcde"]);
-        let m = DictionaryMatcher::from_dictionary(d.as_view());
-        assert_eq!(m.find_longest_match(b"abcde"), (id_of(&d, b"abcde"), 5));
-        assert_eq!(m.find_longest_match(b"abc"), (id_of(&d, b"ab"), 2));
-        assert_eq!(m.find_longest_match(b"abcdX"), (id_of(&d, b"ab"), 2));
-        assert_eq!(m.find_longest_match(b"az"), (id_of(&d, b"a"), 1));
-    }
-
-    #[test]
-    fn dictionary_matcher_long_token() {
-        let d = make_test_dictionary(&[b"ABCDEFGHI", b"ABCDEFGHIJKLMNOP"]);
-        let m = DictionaryMatcher::from_dictionary(d.as_view());
-        assert_eq!(
-            m.find_longest_match(b"ABCDEFGHIX"),
-            (id_of(&d, b"ABCDEFGHI"), 9)
-        );
-        assert_eq!(
-            m.find_longest_match(b"ABCDEFGHIJKLMNOPQ"),
-            (id_of(&d, b"ABCDEFGHIJKLMNOP"), 16)
-        );
-    }
-
-    #[test]
-    fn dictionary_matcher_trailing_zero_bytes() {
-        // Zero-padded keys tie for these tokens; the length bound must
-        // separate them.
-        let d = make_test_dictionary(&[b"ab", b"ab\0", b"ab\0\0x"]);
-        let m = DictionaryMatcher::from_dictionary(d.as_view());
-        assert_eq!(m.find_longest_match(b"ab"), (id_of(&d, b"ab"), 2));
-        assert_eq!(m.find_longest_match(b"ab\0"), (id_of(&d, b"ab\0"), 3));
-        assert_eq!(m.find_longest_match(b"ab\0\0"), (id_of(&d, b"ab\0"), 3));
-        assert_eq!(m.find_longest_match(b"ab\0\0x"), (id_of(&d, b"ab\0\0x"), 5));
-        assert_eq!(m.find_longest_match(b"a\0"), (id_of(&d, b"a"), 1));
-    }
-
-    #[test]
-    fn dictionary_matcher_all_ff_window() {
-        // A window of 16 `0xFF` bytes has the same key as the pads after the
-        // last token. The token counts leave the last block part empty.
-        for extra in [
-            &[b"ab".as_slice()][..],
-            &[b"ab", b"\xFF\xFF", b"\xFF\xFF\xFFa"],
-        ] {
-            let d = make_test_dictionary(extra);
-            assert_ne!(d.num_tokens() % BLOCK_KEYS, 0);
-            let m = DictionaryMatcher::from_dictionary(d.as_view());
-            for len in 1..=MAX_TOKEN_SIZE + 4 {
-                let data = vec![0xFF; len];
-                assert_eq!(
-                    m.find_longest_match(&data),
-                    brute_force_match(&d, &data),
-                    "{len} bytes"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn dictionary_matcher_ignores_bytes_past_window() {
-        // The key holds the bytes after a short window too. They extend
-        // tokens that are longer than the window, and that must not change
-        // the match.
-        let d = make_test_dictionary(&[b"ab", b"abc", b"abcd", b"b\xFF", b"\xFF\xFF"]);
-        let m = DictionaryMatcher::from_dictionary(d.as_view());
-        for (data, win) in [
-            (&b"abcd"[..], 1),
-            (b"abcd", 2),
-            (b"abcd", 3),
-            (b"abcdx", 4),
-            (b"b\xFF\xFF", 1),
-            (b"\xFF\xFF\xFF", 1),
-        ] {
-            let window = &data[..win];
-            assert_eq!(
-                m.find_all(data, &[0], &[win])[0],
-                brute_force_match(&d, window),
-                "{window:?}"
-            );
-        }
-    }
-
-    #[hegel::test(test_cases = 500)]
-    fn dictionary_matcher_agrees_with_trainer_matcher(tc: TestCase) {
-        let bytes = || gs::vecs(gs::sampled_from(&PROPERTY_ALPHABET[..]));
-        let extra: Vec<Vec<u8>> =
-            tc.draw(gs::vecs(bytes().min_size(2).max_size(MAX_TOKEN_SIZE)).max_size(300));
-        // Runs of one byte reach the pad key: 16 bytes of `0xFF`.
-        let data: Vec<u8> = if tc.draw(gs::booleans()) {
-            let byte = tc.draw(gs::sampled_from(&PROPERTY_ALPHABET[..]));
-            let len = tc.draw(
-                gs::integers::<usize>()
-                    .min_value(1)
-                    .max_value(MAX_TOKEN_SIZE + 4),
-            );
-            vec![byte; len]
-        } else {
-            tc.draw(bytes().min_size(1).max_size(MAX_TOKEN_SIZE + 4))
-        };
-        let win = tc.draw(
-            gs::integers::<usize>()
-                .min_value(1)
-                .max_value(data.len().min(MAX_TOKEN_SIZE)),
-        );
-
-        let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
-        let d = make_test_dictionary(&extra);
-        let view = d.as_view();
-        let m = DictionaryMatcher::from_dictionary(view);
-        let (trainer, trainer_tokens) = trainer_matcher(view);
-
-        // The window is the first `win` bytes; the bytes after it are in
-        // `data` too, so the key holds them.
-        let window = &data[..win];
-        let (token, len) = m.find_all(&data, &[0], &[win])[0];
-        assert_eq!((token, len), brute_force_match(&d, window));
-
-        let (expected, expected_len) = trainer.find_longest_match(window);
-        assert_eq!(len, expected_len);
-        assert_eq!(view.token(token), trainer_tokens[usize::from(expected)]);
-    }
-
-    #[test]
-    fn dictionary_matcher_agrees_with_brute_force() {
-        use rand::rngs::StdRng;
-        use rand::{RngExt, SeedableRng};
-
-        // A small alphabet makes shared prefixes and nested tokens common.
-        let mut rng = StdRng::seed_from_u64(7);
-        let alphabet = [b'a', b'b', b'c', 0u8, 0xFF];
-        let random_bytes = |rng: &mut StdRng, len: usize| -> Vec<u8> {
-            (0..len)
-                .map(|_| alphabet[rng.random_range(0..alphabet.len())])
-                .collect()
-        };
-
-        let extra: Vec<Vec<u8>> = (0..2000)
-            .map(|_| {
-                let len = rng.random_range(2..=MAX_TOKEN_SIZE);
-                random_bytes(&mut rng, len)
-            })
-            .collect();
-        let extra: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
-        let d = make_test_dictionary(&extra);
-        let m = DictionaryMatcher::from_dictionary(d.as_view());
-
-        for _ in 0..20_000 {
-            let len = rng.random_range(1..=MAX_TOKEN_SIZE + 4);
-            let data = random_bytes(&mut rng, len);
-            assert_eq!(
-                m.find_longest_match(&data),
-                brute_force_match(&d, &data),
-                "input {data:?}"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-#[path = "dictionary_matcher_rank_tests.rs"]
-mod rank_tests;
+mod tests;

@@ -1,37 +1,53 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! The trained encoder: pairs a [`CompactDictionary`] with a [`DictionaryMatcher`]
-//! that drives encoding. Build with [`Parser::train`]; encode with
-//! [`Parser::parse`].
+//! Parsing: a trained dictionary and rows in, a [`Column`] of codes out.
+//!
+//! [`Parser`] holds the dictionary and a [`ImmutableLpm`] built from it;
+//! [`Parser::train`] runs the trainer first. Each row is encoded greedily:
+//! every code is the longest token that prefixes the rest of the row. The work
+//! is done by:
+//! - [`lanes`]: cuts the input into batches, and each batch into lanes of rows
+//!   that advance together, on the fastest path the CPU has;
+//! - `vector` (x86-64 only): the lanes in AVX-512 or AVX2 registers, on Intel
+//!   CPUs whose gathers are fast.
 
 use crate::column::Column;
 use crate::core::dictionary::{CompactDictionary, Dictionary};
 use crate::core::offset::Offset;
 use crate::core::types::Token;
 use crate::encoding::config::{Config, Error};
-use crate::encoding::dictionary_matcher::DictionaryMatcher;
-use crate::encoding::lanes::{self, LaneBuffers};
-use crate::encoding::rows::{ArrowRows, Rows};
+use crate::encoding::lpm::ImmutableLpm;
+use crate::encoding::rows::{ArrowRows, Rows, validate_offsets};
 use crate::encoding::trainer::{TrainingConfig, train};
 
-/// A trained encoder. Holds the [`CompactDictionary`] (cloned into each
-/// [`Column`] so columns are self-contained) and a crate-private, encode-side
-/// longest-prefix matcher built from it.
+mod lanes;
+#[cfg(target_arch = "x86_64")]
+mod vector;
+
+use lanes::LaneBuffers;
+
+/// Encodes rows with a trained dictionary.
+///
+/// [`Parser::train`] learns the dictionary from rows, and [`Parser::parse`]
+/// encodes rows with it into a [`Column`].
 ///
 /// Each row is encoded greedily and on its own: every code is the longest
 /// dictionary token that prefixes the rest of its row. Equality, prefix and
 /// substring search over the codes rely on this, see [`search`](crate::search).
 #[derive(Debug, Clone)]
 pub struct Parser {
-    /// The trained dictionary: sorted and read-padded.
+    /// The trained dictionary: sorted and read-padded. Columns get a copy of
+    /// it, but their codes come from a matcher built from it at training:
+    /// replacing it makes the codes refer to the wrong tokens.
     pub dict: CompactDictionary,
-    pub(crate) lpm: DictionaryMatcher,
+    /// Finds the longest token at each position of a row; built from `dict`.
+    pub(crate) lpm: ImmutableLpm,
 }
 
 impl Parser {
-    /// Train a dictionary against `bytes` / `offsets` and build the matching
-    /// matcher. `offsets` has length `n + 1`.
+    /// Learn a dictionary from the rows of an Arrow `(bytes, offsets)` pair:
+    /// row `i` is `bytes[offsets[i]..offsets[i + 1]]`.
     ///
     /// # Errors
     /// [`Error::InvalidArg`] if `offsets` is empty or its last entry exceeds
@@ -48,7 +64,8 @@ impl Parser {
         Self::train_rows(&ArrowRows::new(bytes, offsets), cfg)
     }
 
-    /// Train directly from a [`Rows`] input without flattening it first.
+    /// Like [`Parser::train`], for rows in any [`Rows`] form, such as a slice
+    /// of byte strings, rather than one Arrow `(bytes, offsets)` pair.
     pub fn train_rows<R: Rows + ?Sized>(rows: &R, cfg: Config) -> Self {
         let internal_cfg: TrainingConfig = cfg.into();
         Self::new(train(rows, &internal_cfg))
@@ -57,13 +74,13 @@ impl Parser {
     /// Pair a trained dictionary (sorted, complete and read-padded, as
     /// [`train`] returns it) with the matcher built from it.
     fn new(dict: CompactDictionary) -> Self {
-        let lpm = DictionaryMatcher::from_dictionary(dict.as_view());
+        let lpm = ImmutableLpm::from_dictionary(dict.as_view());
         Self { dict, lpm }
     }
 
-    /// Encode `bytes` / `offsets` using this parser. The dictionary is cloned
-    /// into the returned [`Column`], so the column is self-contained — the
-    /// strings need not be the corpus the parser was trained on.
+    /// Encode the rows of an Arrow `(bytes, offsets)` pair, which need not be
+    /// the rows the parser was trained on. The returned [`Column`] holds a copy
+    /// of the dictionary.
     ///
     /// # Errors
     /// [`Error::InvalidArg`] if `offsets` is empty or its last entry exceeds
@@ -132,68 +149,60 @@ impl Parser {
     }
 }
 
-/// Validate the `(bytes, offsets)` Arrow pair: `offsets` must be non-empty and
-/// monotonic non-decreasing (the Arrow contract, debug-asserted), and its last
-/// (maximum) offset must fit and be `<= bytes.len()`. `O(1)` in release.
-pub(crate) fn validate_offsets<O: Offset>(bytes: &[u8], offsets: &[O]) -> Result<(), Error> {
-    debug_assert!(
-        offsets
-            .windows(2)
-            .all(|w| w[0].to_usize() <= w[1].to_usize()),
-        "offsets must be monotonic non-decreasing",
-    );
-    let last = offsets.last().ok_or(Error::InvalidArg)?;
-    if last.to_usize() > bytes.len() {
-        return Err(Error::InvalidArg);
-    }
-    Ok(())
+/// Row offsets of a batch: the caller's Arrow offsets, or `usize` offsets
+/// into a batch copy.
+pub(crate) trait OffsetLike: Copy {
+    fn to_usize(self) -> usize;
 }
+
+impl<T: Offset> OffsetLike for T {
+    #[inline]
+    fn to_usize(self) -> usize {
+        Offset::to_usize(self)
+    }
+}
+
+impl OffsetLike for usize {
+    #[inline]
+    fn to_usize(self) -> usize {
+        self
+    }
+}
+
+// A trained `Parser` can be shared between threads and parse in parallel. Its
+// fields are plain data; this stops compiling if a type moved into it ever
+// holds a raw pointer or other non-thread-safe state.
+const _: () = {
+    const fn shareable<T: Send + Sync>() {}
+    shareable::<Parser>();
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::dictionary::{
-        CompactDictionary, CompactDictionaryView, Dictionary, DictionaryView,
-    };
-    use crate::encoding::trainer::{ThresholdSpec, TrainingConfig, train};
+    use crate::core::dictionary::{CompactDictionaryView, Dictionary, DictionaryView};
+    use crate::encoding::trainer::{TrainingConfig, train};
     use crate::{DEFAULT_CONFIG, MaxDictBits};
 
-    fn encode_strings<O: Offset>(
-        bytes: &[u8],
-        offsets: &[O],
-        lpm: &DictionaryMatcher,
-    ) -> (Vec<Token>, Vec<O>) {
-        let rows = ArrowRows::new(bytes, offsets);
-        let mut codes = Vec::new();
-        let mut row_offsets = vec![O::from_usize(0)];
-        for i in 0..rows.num_rows() {
-            let row = rows.row(i);
-            let mut pos = 0;
-            while pos < row.len() {
-                let (tok, mlen) = lpm.find_longest_match(&row[pos..]);
-                codes.push(tok);
-                pos += mlen;
-            }
-            row_offsets.push(O::from_usize(codes.len()));
-        }
-        (codes, row_offsets)
-    }
-
     use crate::test_corpus::{
-        alternating_strings as make_alternating_strings, binary_strings as make_binary_strings,
-        homogeneous_strings as make_homogeneous_strings, make_raw,
-        mixed_length_strings as make_mixed_length_strings,
+        Raw, alternating_strings as make_alternating_strings,
+        binary_strings as make_binary_strings, homogeneous_strings as make_homogeneous_strings,
+        make_raw, mixed_length_strings as make_mixed_length_strings,
         random_ascii_strings as make_random_strings, user_strings as make_user_strings,
     };
 
-    fn make_base_dict() -> CompactDictionary {
-        let mut bytes = Vec::new();
-        let mut offsets = vec![0u32];
-        for i in 0u16..=255 {
-            bytes.push(i as u8);
-            offsets.push(bytes.len() as u32);
-        }
-        CompactDictionary::from_raw(bytes, offsets)
+    /// A parser trained on `raw` with a fixed threshold of 2.
+    fn trained_parser(raw: &Raw, max_dict_bits: u8) -> Parser {
+        let cfg = TrainingConfig {
+            max_dict_bits,
+            ..TrainingConfig::fixed(2)
+        };
+        Parser::new(train(&ArrowRows::new(&raw.data, &raw.offsets), &cfg))
+    }
+
+    /// A parser holding only the 256 single-byte tokens: trained on no rows.
+    fn base_parser() -> Parser {
+        trained_parser(&make_raw::<&[u8]>(&[]), 16)
     }
 
     /// Decode the whole flat code stream against `dict`.
@@ -221,46 +230,39 @@ mod tests {
         out
     }
 
-    fn roundtrip_all<S: AsRef<[u8]>>(strings: &[S], max_dict_bits: u8, seed: u64) -> bool {
+    fn roundtrip_all<S: AsRef<[u8]>>(strings: &[S], max_dict_bits: u8) -> bool {
         if strings.is_empty() {
             return true;
         }
         let raw = make_raw(strings);
-        let cfg = TrainingConfig {
-            max_dict_bits,
-            threshold: ThresholdSpec::Fixed(2),
-            seed: Some(seed),
-        };
-        let parser = Parser::new(train(&ArrowRows::new(&raw.data, &raw.offsets), &cfg));
-        let (codes, _) = encode_strings(&raw.data, &raw.offsets, &parser.lpm);
-        decode_all(&codes, parser.dict.as_view()) == raw.data
+        let column = trained_parser(&raw, max_dict_bits)
+            .parse(&raw.data, &raw.offsets)
+            .unwrap();
+        decode_all(&column.codes, column.dict.as_view()) == raw.data
     }
 
     const WIDTHS: &[u8] = &[9, 10, 11, 12, 13, 14, 15, 16];
 
     #[test]
     fn zero_strings_produces_no_codes() {
-        let lpm = DictionaryMatcher::from_dictionary(make_base_dict().as_view());
-        let (codes, row_offsets) = encode_strings::<u32>(&[], &[0], &lpm);
-        assert!(codes.is_empty());
-        assert_eq!(row_offsets, vec![0u32]);
+        let column: Column<u32> = base_parser().parse(&[], &[0]).unwrap();
+        assert!(column.codes.is_empty());
+        assert_eq!(column.row_offsets, vec![0u32]);
     }
 
     #[test]
     fn single_empty_string_produces_no_codes() {
-        let lpm = DictionaryMatcher::from_dictionary(make_base_dict().as_view());
-        let (codes, row_offsets) = encode_strings::<u32>(&[], &[0, 0], &lpm);
-        assert!(codes.is_empty());
-        assert_eq!(row_offsets, vec![0u32, 0]);
+        let column: Column<u32> = base_parser().parse(&[], &[0, 0]).unwrap();
+        assert!(column.codes.is_empty());
+        assert_eq!(column.row_offsets, vec![0u32, 0]);
     }
 
     #[test]
     fn row_offsets_delimit_each_row() {
-        let lpm = DictionaryMatcher::from_dictionary(make_base_dict().as_view());
-        let d = make_base_dict();
         let strings: &[&[u8]] = &[b"alpha", b"", b"beta beta", b"gamma"];
         let raw = make_raw(strings);
-        let (codes, row_offsets) = encode_strings(&raw.data, &raw.offsets, &lpm);
+        let column = base_parser().parse(&raw.data, &raw.offsets).unwrap();
+        let (codes, row_offsets) = (&column.codes, &column.row_offsets);
 
         assert_eq!(row_offsets.len(), strings.len() + 1);
         assert_eq!(row_offsets[0], 0);
@@ -269,31 +271,28 @@ mod tests {
             assert!(w[1] >= w[0], "row_offsets must be monotonic");
         }
         for (i, s) in strings.iter().enumerate() {
-            assert_eq!(decode_row(&codes, &row_offsets, d.as_view(), i), *s);
+            assert_eq!(decode_row(codes, row_offsets, column.dict.as_view(), i), *s);
         }
     }
 
     #[test]
     fn base_tokens_single_known_string() {
-        let lpm = DictionaryMatcher::from_dictionary(make_base_dict().as_view());
-        let d = make_base_dict();
         let raw = make_raw(&["Hello, World!"]);
-        let (codes, _) = encode_strings(&raw.data, &raw.offsets, &lpm);
-        assert_eq!(decode_all(&codes, d.as_view()), b"Hello, World!");
+        let column = base_parser().parse(&raw.data, &raw.offsets).unwrap();
+        assert_eq!(
+            decode_all(&column.codes, column.dict.as_view()),
+            b"Hello, World!"
+        );
     }
 
     #[test]
-    fn trained_lpm_produces_multi_byte_tokens() {
+    fn trained_parser_uses_multi_byte_tokens() {
         let raw = make_raw(&make_homogeneous_strings(50, 40, b'a'));
-        let cfg = TrainingConfig {
-            max_dict_bits: 16,
-            threshold: ThresholdSpec::Fixed(2),
-            seed: Some(42),
-        };
-        let parser = Parser::new(train(&ArrowRows::new(&raw.data, &raw.offsets), &cfg));
-        let (codes, _) = encode_strings(&raw.data, &raw.offsets, &parser.lpm);
+        let column = trained_parser(&raw, 16)
+            .parse(&raw.data, &raw.offsets)
+            .unwrap();
         assert!(
-            codes.len() < raw.data.len(),
+            column.codes.len() < raw.data.len(),
             "parser did not use multi-byte tokens"
         );
     }
@@ -324,13 +323,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_offsets_rejects_empty_and_overflow() {
-        assert_eq!(validate_offsets::<u32>(b"abc", &[]), Err(Error::InvalidArg));
-        assert_eq!(validate_offsets(b"abc", &[0u32, 4]), Err(Error::InvalidArg));
-        assert_eq!(validate_offsets(b"abc", &[0u32, 3]), Ok(()));
-    }
-
-    #[test]
     fn nonzero_start_offset_roundtrips() {
         let bytes = b"skipalphabetaunused";
         let offsets = [4u32, 9, 13];
@@ -350,39 +342,35 @@ mod tests {
     #[test]
     fn roundtrip_user_strings() {
         for &bits in WIDTHS {
-            assert!(roundtrip_all(&make_user_strings(50), bits, 42));
+            assert!(roundtrip_all(&make_user_strings(50), bits));
         }
     }
 
     #[test]
     fn roundtrip_random_ascii_strings() {
         for &bits in WIDTHS {
-            assert!(roundtrip_all(&make_random_strings(60, 50, 1337), bits, 42));
+            assert!(roundtrip_all(&make_random_strings(60, 50, 1337), bits));
         }
     }
 
     #[test]
     fn roundtrip_binary_strings_with_nul_bytes() {
         for &bits in WIDTHS {
-            assert!(roundtrip_all(&make_binary_strings(40, 30, 777), bits, 42));
+            assert!(roundtrip_all(&make_binary_strings(40, 30, 777), bits));
         }
     }
 
     #[test]
     fn roundtrip_homogeneous_strings() {
         for &bits in WIDTHS {
-            assert!(roundtrip_all(
-                &make_homogeneous_strings(30, 40, b'a'),
-                bits,
-                42
-            ));
+            assert!(roundtrip_all(&make_homogeneous_strings(30, 40, b'a'), bits));
         }
     }
 
     #[test]
     fn roundtrip_alternating_strings() {
         for &bits in WIDTHS {
-            assert!(roundtrip_all(&make_alternating_strings(30, 40), bits, 42));
+            assert!(roundtrip_all(&make_alternating_strings(30, 40), bits));
         }
     }
 
@@ -391,8 +379,7 @@ mod tests {
         for &bits in WIDTHS {
             assert!(roundtrip_all(
                 &make_mixed_length_strings(80, 100, 31415),
-                bits,
-                42
+                bits
             ));
         }
     }
