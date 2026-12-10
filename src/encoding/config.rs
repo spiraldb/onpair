@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Public training configuration and the crate-internal form it lowers to.
+//! Public training configuration.
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Public config.
@@ -156,78 +156,10 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal training config — crate-private. Kept richer than the public Config
-// so unit tests can still drive fixed-threshold training.
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FixedThreshold {
-    pub(crate) value: u8,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub(crate) struct DynamicThreshold {
-    pub(crate) sample_fraction: f64,
-    /// At most this many sampled bytes per dictionary token.
-    pub(crate) sample_cap: usize,
-}
-
-impl Default for DynamicThreshold {
-    fn default() -> Self {
-        Self {
-            sample_fraction: 0.15,
-            sample_cap: 4096,
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug)]
-#[allow(dead_code)] // `Fixed` is used only in tests
-pub(crate) enum ThresholdSpec {
-    Fixed(FixedThreshold),
-    Dynamic(DynamicThreshold),
-}
-
-impl Default for ThresholdSpec {
-    fn default() -> Self {
-        Self::Dynamic(DynamicThreshold::default())
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct TrainingConfig {
-    pub(crate) max_dict_bits: u8,
-    pub(crate) threshold: ThresholdSpec,
-    pub(crate) seed: Option<u64>,
-}
-
-impl Default for TrainingConfig {
-    fn default() -> Self {
-        Self {
-            max_dict_bits: 16,
-            threshold: ThresholdSpec::default(),
-            seed: None,
-        }
-    }
-}
-
-impl From<Config> for TrainingConfig {
-    fn from(c: Config) -> Self {
-        Self {
-            max_dict_bits: c.max_dict_bits.value(),
-            threshold: ThresholdSpec::Dynamic(DynamicThreshold {
-                sample_fraction: c.threshold.value(),
-                sample_cap: c.threshold.sample_cap() as usize,
-            }),
-            seed: c.seed,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoding::trainer::{ThresholdSpec, TrainingConfig};
 
     #[test]
     fn default_config_uses_a_deterministic_seed() {
@@ -249,6 +181,6 @@ mod tests {
         let ThresholdSpec::Dynamic(dt) = TrainingConfig::from(cfg).threshold else {
             panic!("the public config always trains with a dynamic threshold");
         };
-        assert_eq!((dt.sample_fraction, dt.sample_cap), (0.15, 2048));
+        assert_eq!(dt, threshold);
     }
 }
