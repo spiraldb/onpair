@@ -19,8 +19,8 @@ use crate::core::validate::{InvalidColumn, panic_malformed};
 use crate::decoding::{self, OutputTooSmall};
 use crate::search::index::TokenFrequencyIndexView;
 use crate::search::{
-    ContainsDfa, ContainsError, ContainsScan, PrefixQuery, equals, row_contains, starts_with,
-    tokenize,
+    CaseFolding, ContainsDfa, ContainsError, ContainsScan, FoldedQuery, PrefixQuery, equals,
+    equals_folded, row_contains, starts_with, starts_with_folded, tokenize,
 };
 
 /// Owned compressed column, produced by [`Column::compress`] /
@@ -277,6 +277,65 @@ impl<'a, O: Offset> ColumnView<'a, O> {
         frequencies: TokenFrequencyIndexView<'_>,
     ) -> Result<Vec<usize>, ContainsError> {
         let scan = ContainsScan::new(pattern, self.dict, frequencies)?;
+        let mut rows = Vec::new();
+        scan.scan(self.codes, self.row_offsets, &mut rows);
+        Ok(rows)
+    }
+
+    /// Ascending indices of the rows equal to `needle` under `case_folding`,
+    /// prepared once as a [`FoldedQuery`] and matched per row.
+    ///
+    /// # Errors
+    /// Returns [`ContainsError::NonAsciiPattern`] if `case_folding` is
+    /// [`CaseFolding::UnicodeSimple`] and `needle` contains non-ASCII bytes.
+    ///
+    /// # Panics
+    /// Panics with [`InvalidColumn::BadRowOffsets`] if the row offsets decrease or
+    /// reach past the code stream, as [`row_codes`](Self::row_codes) does.
+    pub fn rows_equal_to_folded(
+        &self,
+        needle: &[u8],
+        case_folding: CaseFolding,
+    ) -> Result<Vec<usize>, ContainsError> {
+        let query = FoldedQuery::new(needle, case_folding, self.dict)?;
+        Ok(self.select(|codes| equals_folded(codes, &query, self.dict)))
+    }
+
+    /// Ascending indices of the rows starting with `prefix` under `case_folding`,
+    /// prepared once as a [`FoldedQuery`] and matched per row.
+    ///
+    /// # Errors
+    /// Returns [`ContainsError::NonAsciiPattern`] if `case_folding` is
+    /// [`CaseFolding::UnicodeSimple`] and `prefix` contains non-ASCII bytes.
+    ///
+    /// # Panics
+    /// Panics with [`InvalidColumn::BadRowOffsets`] if the row offsets decrease or
+    /// reach past the code stream, as [`row_codes`](Self::row_codes) does.
+    pub fn rows_starting_with_folded(
+        &self,
+        prefix: &[u8],
+        case_folding: CaseFolding,
+    ) -> Result<Vec<usize>, ContainsError> {
+        let query = FoldedQuery::new(prefix, case_folding, self.dict)?;
+        Ok(self.select(|codes| starts_with_folded(codes, &query, self.dict)))
+    }
+
+    /// Ascending indices of the rows containing `pattern` under `case_folding`,
+    /// found by one [`ContainsScan`] over the whole code stream.
+    ///
+    /// # Errors
+    /// Propagates preparation errors from [`ContainsScan::new_with_case_folding`].
+    ///
+    /// # Panics
+    /// As [`rows_containing_with_scan`](Self::rows_containing_with_scan).
+    pub fn rows_containing_with_scan_folded(
+        &self,
+        pattern: &[u8],
+        case_folding: CaseFolding,
+        frequencies: TokenFrequencyIndexView<'_>,
+    ) -> Result<Vec<usize>, ContainsError> {
+        let scan =
+            ContainsScan::new_with_case_folding(pattern, case_folding, self.dict, frequencies)?;
         let mut rows = Vec::new();
         scan.scan(self.codes, self.row_offsets, &mut rows);
         Ok(rows)

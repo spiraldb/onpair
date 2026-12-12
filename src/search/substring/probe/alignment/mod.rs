@@ -7,6 +7,7 @@
 //! begin inside. `mincut` finds the cheapest cut for given edge weights, whose
 //! edges become the cover, a `ProbeCover`.
 
+pub(super) mod general;
 pub(super) mod graph;
 pub(super) mod mincut;
 pub(super) mod starts;

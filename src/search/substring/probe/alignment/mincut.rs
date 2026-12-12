@@ -1,25 +1,45 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Minimum-weight cut of an alignment graph, in linear time.
+//! Minimum-weight cut of an alignment graph.
 //!
 //! A cut puts every node on the source side or the sink side and selects the edges
-//! that cross from the first to the second. Each internal node has at most one
-//! internal successor, so without the source and sink the nodes form a forest whose
-//! roots lead to the sink. That makes the minimum cut a dynamic program over trees.
-//! Alignment and range edges become costs for placing their internal endpoint on
-//! one side.
+//! that cross from the first to the second. For a case-sensitive single-pattern
+//! graph, each internal node has at most one internal successor, so without the
+//! source and sink the nodes form a forest and a linear-time dynamic program finds
+//! the minimum cut directly. For general DAGs (case-insensitive or multi-pattern
+//! alignment graphs, where internal nodes can branch), the solver falls back to
+//! Dinic's max-flow / min-cut algorithm.
 //!
-//! A forward pass, from children to parents in offset order, accumulates subtree
-//! costs. A backward pass assigns sides from the roots down, preferring the sink
-//! side on ties. Unenumerated alignment edges, whose tokens cannot be in a cover,
-//! force their target onto the source side, so they are never cut.
+//! Unenumerated alignment edges, whose tokens cannot be in a cover, are never cut
+//! (forced onto the source side in the forest DP, and given infinite capacity in
+//! the general flow solver).
+
+use std::collections::VecDeque;
 
 use super::graph::Edge;
+
+/// Capacity assigned to uncuttable (`UnenumeratedSet`) edges in the flow solver.
+/// Strictly larger than any valid finite cut weight.
+const INF_CAP: i64 = i64::MAX / 4;
 
 /// A cut solver for one graph, reusable with different edge weights.
 pub(crate) struct MinCut<'a> {
     edges: &'a [Edge<'a>],
+    sink: usize,
+    solver: Solver,
+    /// Cut edge indices from the latest solve, in edge order.
+    cut: Vec<u32>,
+}
+
+enum Solver {
+    /// Linear-time tree DP when internal edges form a forest (out-degree <= 1).
+    Forest(ForestSolver),
+    /// Dinic max-flow / min-cut for general DAGs (case-insensitive / multi-pattern).
+    General(DinicSolver),
+}
+
+struct ForestSolver {
     /// Internal nodes incident to edges, in increasing pattern-offset order.
     active: Vec<u16>,
     /// Next internal node, or the sink for a forest root. Zero means unused.
@@ -33,26 +53,39 @@ pub(crate) struct MinCut<'a> {
     forced_source: Vec<bool>,
     /// Side assignments from the latest solve.
     source_side: Vec<bool>,
-    /// Cut edge indices from the latest solve, in edge order.
-    cut: Vec<u32>,
+}
+
+/// One directed residual arc in [`DinicSolver`].
+#[derive(Clone, Copy)]
+struct Arc {
+    to: u32,
+    rev: u32,
+    cap: i64,
+}
+
+struct DinicSolver {
+    adj: Vec<Vec<Arc>>,
+    /// Index of each input edge's forward arc `(u, arc_idx)` in `adj`.
+    edge_arcs: Vec<(usize, usize)>,
+    level: Vec<i32>,
+    iter: Vec<usize>,
+    queue: VecDeque<usize>,
+    source_side: Vec<bool>,
 }
 
 impl<'a> MinCut<'a> {
-    /// Records the forest of an alignment graph's `edges`, whose sink is `sink`, and
-    /// allocates the solve buffers.
-    ///
-    /// Relies on the alignment graph's shape: edges go forward, each internal node
-    /// has at most one internal successor, and unenumerated edges leave the source.
+    /// Records the topology of an alignment graph's `edges`, whose sink is `sink`,
+    /// and allocates the solve buffers.
     pub(crate) fn new(edges: &'a [Edge<'a>], sink: u16) -> Self {
         let node_count = usize::from(sink) + 1;
-        let mut parent = vec![0; node_count];
+        let mut parent = vec![0u16; node_count];
         let mut forced_source = vec![false; node_count];
+        let mut has_internal = vec![false; node_count];
+        let mut is_forest = true;
 
         for edge in edges {
             let (from, to) = (edge.from, edge.to);
 
-            // Mark incident internal nodes. Until a continuation is found,
-            // treat each as a root with a zero-cost virtual edge to the sink.
             if from != 0 && parent[usize::from(from)] == 0 {
                 parent[usize::from(from)] = sink;
             }
@@ -61,43 +94,107 @@ impl<'a> MinCut<'a> {
             }
 
             if !edge.cuttable() {
-                forced_source[usize::from(to)] = true;
+                if from != 0 || to == sink {
+                    is_forest = false;
+                } else {
+                    forced_source[usize::from(to)] = true;
+                }
             } else if from != 0 && to != sink {
-                parent[usize::from(from)] = to;
+                if has_internal[usize::from(from)] {
+                    is_forest = false;
+                } else {
+                    has_internal[usize::from(from)] = true;
+                    parent[usize::from(from)] = to;
+                }
             }
         }
 
-        let active = (0..=sink)
-            .filter(|&node| parent[usize::from(node)] != 0)
-            .collect();
+        let solver = if is_forest {
+            let active = (0..=sink)
+                .filter(|&node| parent[usize::from(node)] != 0)
+                .collect();
+            Solver::Forest(ForestSolver {
+                active,
+                parent,
+                parent_weight: vec![0; node_count],
+                delta: vec![0; node_count],
+                forced_source,
+                source_side: vec![false; node_count],
+            })
+        } else {
+            let mut adj: Vec<Vec<Arc>> = vec![Vec::new(); node_count];
+            let mut edge_arcs = Vec::with_capacity(edges.len());
+            for edge in edges {
+                let u = usize::from(edge.from);
+                let v = usize::from(edge.to);
+                let fwd = adj[u].len();
+                let rev = adj[v].len();
+                adj[u].push(Arc {
+                    to: v as u32,
+                    rev: rev as u32,
+                    cap: 0,
+                });
+                adj[v].push(Arc {
+                    to: u as u32,
+                    rev: fwd as u32,
+                    cap: 0,
+                });
+                edge_arcs.push((u, fwd));
+            }
+            Solver::General(DinicSolver {
+                adj,
+                edge_arcs,
+                level: vec![-1; node_count],
+                iter: vec![0; node_count],
+                queue: VecDeque::with_capacity(node_count),
+                source_side: vec![false; node_count],
+            })
+        };
 
         Self {
             edges,
-            active,
-            parent,
-            parent_weight: vec![0; node_count],
-            delta: vec![0; node_count],
-            forced_source,
-            source_side: vec![false; node_count],
+            sink: usize::from(sink),
+            solver,
             cut: Vec::new(),
         }
     }
 
-    /// Returns the cheapest cut as ascending indices into the edges. Among equal-cost
-    /// cuts, it picks the one with the inclusion-minimal source side.
+    /// Returns the cheapest cut as ascending indices into the edges.
     ///
     /// `weight(i)` weighs the edge at index `i`, and is only called for cuttable
     /// edges. Weights must be nonnegative and their sum must fit in `i64`, which the
     /// planner's weights do.
     pub(crate) fn solve(&mut self, weight: impl Fn(usize) -> u64) -> &[u32] {
-        let sink = self.parent.len() - 1;
+        let source_side: &[bool] = match &mut self.solver {
+            Solver::Forest(forest) => forest.solve(self.edges, self.sink, &weight),
+            Solver::General(dinic) => dinic.solve(self.edges, self.sink, &weight),
+        };
 
+        self.cut.clear();
+        self.cut
+            .extend(self.edges.iter().enumerate().filter_map(|(index, edge)| {
+                (edge.cuttable()
+                    && source_side[usize::from(edge.from)]
+                    && !source_side[usize::from(edge.to)])
+                .then_some(index as u32)
+            }));
+        &self.cut
+    }
+}
+
+impl ForestSolver {
+    fn solve(
+        &mut self,
+        edges: &[Edge<'_>],
+        sink: usize,
+        weight: &impl Fn(usize) -> u64,
+    ) -> &[bool] {
         // Alignment edges charge the sink side; range edges charge the source
         // side. Greedy edge weights are used when combining subtrees.
         // Direct source-to-sink costs accumulate at the sink and do not affect
         // assignments: those edges must be cut regardless.
         self.delta.fill(0);
-        for (at, edge) in self.edges.iter().enumerate() {
+        for (at, edge) in edges.iter().enumerate() {
             if !edge.cuttable() {
                 continue;
             }
@@ -142,16 +239,91 @@ impl<'a> MinCut<'a> {
             self.source_side[node] = self.forced_source[node] || self.delta[node] < threshold;
         }
 
-        // Direct source-to-sink edges are included automatically.
-        self.cut.clear();
-        self.cut
-            .extend(self.edges.iter().enumerate().filter_map(|(index, edge)| {
-                (edge.cuttable()
-                    && self.source_side[edge.from as usize]
-                    && !self.source_side[edge.to as usize])
-                    .then_some(index as u32)
-            }));
-        &self.cut
+        &self.source_side
+    }
+}
+
+impl DinicSolver {
+    fn solve(
+        &mut self,
+        edges: &[Edge<'_>],
+        sink: usize,
+        weight: &impl Fn(usize) -> u64,
+    ) -> &[bool] {
+        // Reset residual capacities for the new weights.
+        for (at, edge) in edges.iter().enumerate() {
+            let (u, fwd) = self.edge_arcs[at];
+            let cap = if edge.cuttable() {
+                weight(at) as i64
+            } else {
+                INF_CAP
+            };
+            let v = self.adj[u][fwd].to as usize;
+            let rev = self.adj[u][fwd].rev as usize;
+            self.adj[u][fwd].cap = cap;
+            self.adj[v][rev].cap = 0;
+        }
+
+        // Dinic's max-flow algorithm.
+        loop {
+            self.level.fill(-1);
+            self.level[0] = 0;
+            self.queue.clear();
+            self.queue.push_back(0);
+            while let Some(u) = self.queue.pop_front() {
+                let next_level = self.level[u] + 1;
+                for arc in &self.adj[u] {
+                    let v = arc.to as usize;
+                    if arc.cap > 0 && self.level[v] < 0 {
+                        self.level[v] = next_level;
+                        self.queue.push_back(v);
+                    }
+                }
+            }
+            if self.level[sink] < 0 {
+                break;
+            }
+            self.iter.fill(0);
+            while self.dfs(0, sink, INF_CAP) > 0 {}
+        }
+
+        // Nodes reachable from source in the final residual graph form the
+        // inclusion-minimal source side of the minimum cut.
+        self.source_side.fill(false);
+        self.source_side[0] = true;
+        self.queue.clear();
+        self.queue.push_back(0);
+        while let Some(u) = self.queue.pop_front() {
+            for arc in &self.adj[u] {
+                let v = arc.to as usize;
+                if arc.cap > 0 && !self.source_side[v] {
+                    self.source_side[v] = true;
+                    self.queue.push_back(v);
+                }
+            }
+        }
+        &self.source_side
+    }
+
+    fn dfs(&mut self, u: usize, sink: usize, pushed: i64) -> i64 {
+        if u == sink {
+            return pushed;
+        }
+        while self.iter[u] < self.adj[u].len() {
+            let idx = self.iter[u];
+            let arc = self.adj[u][idx];
+            let v = arc.to as usize;
+            if arc.cap > 0 && self.level[u] + 1 == self.level[v] {
+                let flow = self.dfs(v, sink, pushed.min(arc.cap));
+                if flow > 0 {
+                    self.adj[u][idx].cap -= flow;
+                    self.adj[v][arc.rev as usize].cap += flow;
+                    return flow;
+                }
+            }
+            self.iter[u] += 1;
+        }
+        0
     }
 }
 
@@ -313,5 +485,35 @@ mod tests {
             .map(|v| edge(v, v + 1, Some(if v == cheapest { 3 } else { 7 })))
             .collect();
         assert_eq!(cut_steps(&edges, u16::MAX), vec![(cheapest, cheapest + 1)]);
+    }
+
+    /// General DAGs where internal nodes branch (out-degree > 1) use the Dinic
+    /// solver and must agree with exhaustive partition search.
+    #[test]
+    fn general_dag_cuts_agree_with_exhaustive_partitions() {
+        let edges = [
+            edge(0, 1, None),
+            edge(1, 2, Some(2)),
+            edge(1, 3, Some(3)),
+            edge(2, 3, Some(4)),
+            edge(2, 4, Some(5)),
+            edge(3, 4, Some(1)),
+            edge(0, 4, Some(7)),
+        ];
+        let mut solver = MinCut::new(&edges, 4);
+        assert!(matches!(solver.solver, Solver::General(_)));
+        let got = solver.solve(|at| weight(&edges[at])).to_vec();
+        let want = exhaustive_cut(&edges, 4, weight);
+        assert_eq!(got, want);
+
+        // Reuse the same solver with different weights (including zero weights).
+        let alt = |edge: &Edge<'_>| match (edge.from, edge.to) {
+            (1, 2) => 0,
+            (1, 3) => 0,
+            _ => weight(edge),
+        };
+        let got = solver.solve(|at| alt(&edges[at])).to_vec();
+        let want = exhaustive_cut(&edges, 4, alt);
+        assert_eq!(got, want);
     }
 }

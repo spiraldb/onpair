@@ -5,17 +5,20 @@
 //!
 //! Prepare queries once and reuse them across rows or scans:
 //!
-//! * Equality: [`tokenize`](tokenize()) the needle, then call [`equals`](equals()).
-//! * Prefix: build a [`PrefixQuery`], then call [`starts_with`].
+//! * Equality: [`tokenize`](tokenize()) the needle, then call [`equals`](equals());
+//!   for case-folded equality, build a [`FoldedQuery`] and call [`equals_folded`].
+//! * Prefix: build a [`PrefixQuery`], then call [`starts_with`]; for case-folded
+//!   prefixes, build a [`FoldedQuery`] and call [`starts_with_folded`].
 //! * Substring per row: build a [`ContainsDfa`], then call [`row_contains`]. It
 //!   takes one step per code, is exact for rows of any tokenization, needs no
 //!   frequency index, and accepts patterns of up to 255 bytes.
-//! * Substring across rows: build a [`ContainsScan`], then call [`ContainsScan::scan`]
-//!   to append the indices of the matching rows. It searches the whole code stream
-//!   for a few rare tokens, with SIMD where available, and is usually faster. It
-//!   plans with a reusable [`index::TokenFrequencyIndex`], or with the token counts
-//!   of a sample of the codes, requires greedily tokenized rows, and accepts
-//!   patterns of up to 65535 bytes.
+//! * Substring across rows: build a [`ContainsScan`] (exact or with
+//!   [`CaseFolding`]), then call [`ContainsScan::scan`] to append the indices of
+//!   the matching rows. It searches the whole code stream for a few rare tokens,
+//!   with SIMD where available, and is usually faster. It plans with a reusable
+//!   [`index::TokenFrequencyIndex`], or with the token counts of a sample of the
+//!   codes, requires greedily tokenized rows, and accepts patterns of up to 65535
+//!   bytes.
 //!
 //! Search requires a dictionary with unique tokens in bytewise-lexicographic order
 //! and all 256 single-byte tokens. Training or full dictionary validation establishes
@@ -25,6 +28,7 @@
 //! with the same dictionary, as [`Parser`](crate::Parser) encodes them. Validating
 //! external buffers does not establish greedy tokenization.
 
+mod case_fold;
 mod equals;
 pub mod index;
 mod lookup;
@@ -32,6 +36,7 @@ mod prefix;
 mod substring;
 mod tokenize;
 
+pub use case_fold::{CaseFolding, FoldedQuery, equals_folded, starts_with_folded};
 pub use equals::equals;
 pub use lookup::prefix_range;
 pub use prefix::{PrefixQuery, starts_with};

@@ -145,7 +145,7 @@ impl MatchStarts {
 /// starts at or before it. Most hits land a token or two after the previous one, but
 /// some land thousands of tokens later, so the search gallops to a bound, then
 /// binary searches below it.
-fn token_at(offsets: &[u32], from: usize, at: usize) -> usize {
+pub(super) fn token_at(offsets: &[u32], from: usize, at: usize) -> usize {
     let ends = &offsets[from + 1..];
     let mut bound = 1;
     while bound < ends.len() && ends[bound - 1] as usize <= at {

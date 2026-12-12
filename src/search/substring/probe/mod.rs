@@ -71,6 +71,7 @@ pub use cover::ProbeCover;
 use std::fmt;
 use std::sync::Arc;
 
+use alignment::general::GeneralGraph;
 use alignment::graph::AlignmentGraph;
 use scan::{Isa, Matcher, MatcherKind, ScanInput};
 use verify::HitVerifier;
@@ -79,6 +80,7 @@ use crate::core::dictionary::{CompactDictionaryView, DictionaryView};
 use crate::core::offset::Offset;
 use crate::core::types::Token;
 use crate::core::validate::{InvalidColumn, panic_malformed};
+use crate::search::CaseFolding;
 use crate::search::index::{TokenFrequencyIndex, TokenFrequencyIndexView};
 use crate::search::substring::ContainsError;
 
@@ -241,9 +243,86 @@ impl<'d> ContainsScan<'d> {
         dict: CompactDictionaryView<'d>,
         codes: &[Token],
     ) -> Result<Self, ContainsError> {
-        let sample_len = (4 * codes.len().isqrt()).min(codes.len());
-        let frequencies = TokenFrequencyIndex::sample_any(codes, dict.num_tokens(), sample_len);
+        let frequencies = sample_frequencies(codes, dict);
         Self::new(pattern, dict, frequencies.as_view())
+    }
+
+    /// Prepares a scan for `pattern` under `case_folding`.
+    ///
+    /// For [`CaseFolding::Exact`], delegates to [`new`](Self::new). For
+    /// [`CaseFolding::Ascii`] and [`CaseFolding::UnicodeSimple`], builds a
+    /// case-folded alignment DAG and plans a SIMD [`ProbeCover`] over it.
+    ///
+    /// # Errors
+    /// As [`new`](Self::new), plus [`ContainsError::NonAsciiPattern`] if
+    /// `case_folding` is [`CaseFolding::UnicodeSimple`] and `pattern` contains
+    /// non-ASCII bytes.
+    ///
+    /// # Precondition
+    /// As [`new`](Self::new).
+    pub fn new_with_case_folding(
+        pattern: &[u8],
+        case_folding: CaseFolding,
+        dict: CompactDictionaryView<'d>,
+        frequencies: TokenFrequencyIndexView<'_>,
+    ) -> Result<Self, ContainsError> {
+        if case_folding == CaseFolding::Exact {
+            return Self::new(pattern, dict, frequencies);
+        }
+        if case_folding == CaseFolding::UnicodeSimple && !pattern.is_ascii() {
+            return Err(ContainsError::NonAsciiPattern);
+        }
+        if pattern.len() > Self::MAX_PATTERN_LEN {
+            return Err(ContainsError::PatternTooLong {
+                length: pattern.len(),
+                max: Self::MAX_PATTERN_LEN,
+            });
+        }
+        check_frequencies(dict, frequencies)?;
+        if pattern.is_empty() {
+            return Ok(Self {
+                dict,
+                query: Query::Everything,
+            });
+        }
+        let isa = scan::detect_isa();
+        let graph = GeneralGraph::new(dict, pattern, case_folding)?;
+        let edges: Vec<_> = graph.edges().collect();
+        let plan = plan::select(&edges, graph.sink(), frequencies, isa);
+        debug_assert!(!plan.cover.is_empty(), "empty cover for {pattern:?}");
+        Ok(Self {
+            dict,
+            query: Query::Scan(Arc::new(Prepared {
+                matcher: scan::prepare(isa, plan.matcher, &plan.cover),
+                probe_cover: plan.cover,
+                isa,
+                kind: plan.matcher,
+                verifier: HitVerifier::new_window(&graph, &edges, &plan.cut, pattern, case_folding),
+                hit_density: fraction(plan.hits, frequencies.total_frequency()),
+            })),
+        })
+    }
+
+    /// Prepares a scan for `pattern` under `case_folding`, sampling token
+    /// frequencies from `codes` as [`new_sampled`](Self::new_sampled) does.
+    ///
+    /// # Errors
+    /// As [`new_with_case_folding`](Self::new_with_case_folding), except
+    /// [`ContainsError::FrequencyIndexMismatch`].
+    ///
+    /// # Precondition
+    /// As [`new`](Self::new).
+    pub fn new_sampled_with_case_folding(
+        pattern: &[u8],
+        case_folding: CaseFolding,
+        dict: CompactDictionaryView<'d>,
+        codes: &[Token],
+    ) -> Result<Self, ContainsError> {
+        if case_folding == CaseFolding::Exact {
+            return Self::new_sampled(pattern, dict, codes);
+        }
+        let frequencies = sample_frequencies(codes, dict);
+        Self::new_with_case_folding(pattern, case_folding, dict, frequencies.as_view())
     }
 
     /// Appends to `out` the index of every row that contains the pattern, in
@@ -340,6 +419,12 @@ impl fmt::Debug for ContainsScan<'_> {
         }
         debug.finish_non_exhaustive()
     }
+}
+
+/// Samples token frequencies from `codes` for planning a [`ContainsScan`].
+fn sample_frequencies(codes: &[Token], dict: CompactDictionaryView<'_>) -> TokenFrequencyIndex {
+    let sample_len = (4 * codes.len().isqrt()).min(codes.len());
+    TokenFrequencyIndex::sample_any(codes, dict.num_tokens(), sample_len)
 }
 
 /// Rejects a frequency index that counts a different number of tokens than `dict`

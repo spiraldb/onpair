@@ -29,6 +29,9 @@ pub enum ContainsError {
         /// The pattern byte without a token.
         byte: u8,
     },
+    /// [`CaseFolding::UnicodeSimple`](crate::search::CaseFolding::UnicodeSimple)
+    /// requires pure ASCII patterns, but a pattern contained non-ASCII bytes.
+    NonAsciiPattern,
 }
 
 impl fmt::Display for ContainsError {
@@ -51,6 +54,12 @@ impl fmt::Display for ContainsError {
                 write!(
                     f,
                     "found no single-byte token for {byte:#04x}; the dictionary is incomplete or unsorted"
+                )
+            }
+            Self::NonAsciiPattern => {
+                write!(
+                    f,
+                    "Unicode simple case folding only supports ASCII patterns"
                 )
             }
         }

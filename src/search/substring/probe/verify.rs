@@ -23,6 +23,8 @@
 
 use crate::core::dictionary::{CompactDictionaryView, DictionaryView};
 use crate::core::types::Token;
+use crate::search::CaseFolding;
+use crate::search::substring::probe::alignment::general::GeneralGraph;
 use crate::search::substring::probe::alignment::graph::{
     AlignmentGraph, Edge as GraphEdge, EdgeKind, Node, Overlap,
 };
@@ -223,9 +225,69 @@ struct OverlapEdge {
     listed: bool,
 }
 
-/// An alignment graph compiled for hit verification.
+/// Hit verifier for a [`ContainsScan`](crate::search::ContainsScan).
 #[derive(Debug)]
-pub(super) struct HitVerifier {
+pub(super) enum HitVerifier {
+    /// Alignment-graph walk for a single case-sensitive pattern.
+    Exact(ExactHitVerifier),
+    /// Bounded local-window verifier for case-folded and/or multi-pattern scans.
+    Window(WindowHitVerifier),
+}
+
+impl HitVerifier {
+    /// Compiles `graph`, the case-sensitive alignment graph of `pattern`.
+    pub(super) fn new(
+        graph: &AlignmentGraph,
+        edges: &[GraphEdge<'_>],
+        cut: &[u32],
+        pattern: &[u8],
+    ) -> Self {
+        Self::Exact(ExactHitVerifier::new(graph, edges, cut, pattern))
+    }
+
+    /// Compiles a bounded-window verifier for `graph`, covering `pattern` under
+    /// `case_folding` along the planner's `cut`.
+    pub(super) fn new_window(
+        graph: &GeneralGraph,
+        edges: &[GraphEdge<'_>],
+        cut: &[u32],
+        pattern: &[u8],
+        case_folding: CaseFolding,
+    ) -> Self {
+        Self::Window(WindowHitVerifier::new(
+            graph,
+            edges,
+            cut,
+            pattern,
+            case_folding,
+        ))
+    }
+
+    /// Whether an occurrence of a compiled pattern within `codes[row_start..row_end]`
+    /// covers the code at `hit_code_index`.
+    #[inline]
+    pub(super) fn check(
+        &self,
+        dict: CompactDictionaryView<'_>,
+        codes: &[Token],
+        row_start: usize,
+        row_end: usize,
+        hit_code_index: usize,
+    ) -> bool {
+        match self {
+            Self::Exact(verifier) => {
+                verifier.check(dict, codes, row_start, row_end, hit_code_index)
+            }
+            Self::Window(verifier) => {
+                verifier.check(dict, codes, row_start, row_end, hit_code_index)
+            }
+        }
+    }
+}
+
+/// An alignment graph compiled for case-sensitive hit verification.
+#[derive(Debug)]
+pub(super) struct ExactHitVerifier {
     /// The greedy and range edge of each pattern offset before the sink: the graph's
     /// own nodes.
     nodes: Vec<Node>,
@@ -237,16 +299,11 @@ pub(super) struct HitVerifier {
     overlaps: Vec<Option<OverlapEdge>>,
 }
 
-impl HitVerifier {
+impl ExactHitVerifier {
     /// Compiles `graph`, the alignment graph of `pattern`, nonempty, whose edges are
     /// `edges`. A hit is tried only on the edges `cut` indexes, which every
     /// occurrence crosses, as the planner's cut does.
-    pub(super) fn new(
-        graph: &AlignmentGraph,
-        edges: &[GraphEdge<'_>],
-        cut: &[u32],
-        pattern: &[u8],
-    ) -> Self {
+    fn new(graph: &AlignmentGraph, edges: &[GraphEdge<'_>], cut: &[u32], pattern: &[u8]) -> Self {
         let overlaps = graph
             .overlaps
             .iter()
@@ -379,6 +436,272 @@ impl HitVerifier {
     }
 }
 
+/// Compiled pattern metadata for [`WindowHitVerifier`].
+#[derive(Debug)]
+struct WindowPattern {
+    /// Normalized bytes (lowercased when ASCII/Unicode-folding).
+    bytes: Vec<u8>,
+    /// Maximum UTF-8 byte length of any match of this pattern.
+    max_match_bytes: usize,
+    /// Possible first bytes of a match (`1..=3` entries).
+    first_bytes: [u8; 3],
+    num_first_bytes: u8,
+}
+
+impl WindowPattern {
+    fn new(pattern: &[u8], case_folding: CaseFolding) -> Self {
+        let bytes: Vec<u8> = match case_folding {
+            CaseFolding::Exact => pattern.to_vec(),
+            CaseFolding::Ascii | CaseFolding::UnicodeSimple => {
+                pattern.iter().map(u8::to_ascii_lowercase).collect()
+            }
+        };
+        let max_match_bytes = if case_folding == CaseFolding::UnicodeSimple {
+            bytes.len()
+                + bytes
+                    .iter()
+                    .map(|&b| match b {
+                        b's' => 1,
+                        b'k' => 2,
+                        _ => 0,
+                    })
+                    .sum::<usize>()
+        } else {
+            bytes.len()
+        };
+        let mut first_bytes = [0u8; 3];
+        let mut num_first_bytes = 0u8;
+        if let Some(&first) = bytes.first() {
+            first_bytes[0] = first;
+            num_first_bytes = 1;
+            if case_folding != CaseFolding::Exact {
+                let upper = first.to_ascii_uppercase();
+                if upper != first {
+                    first_bytes[num_first_bytes as usize] = upper;
+                    num_first_bytes += 1;
+                }
+            }
+            if case_folding == CaseFolding::UnicodeSimple {
+                if first == b's' {
+                    first_bytes[num_first_bytes as usize] = 0xC5;
+                    num_first_bytes += 1;
+                } else if first == b'k' {
+                    first_bytes[num_first_bytes as usize] = 0xE2;
+                    num_first_bytes += 1;
+                }
+            }
+        }
+        Self {
+            bytes,
+            max_match_bytes,
+            first_bytes,
+            num_first_bytes,
+        }
+    }
+}
+
+/// Bounded local-window verifier for case-folded scans.
+///
+/// Tokens that contain the whole pattern are accepted in one table lookup
+/// without touching neighboring codes. All other hits decode only the bounded
+/// token window spanning at most `max_match_bytes - 1` bytes on either side of
+/// the hit (stack-allocated for typical patterns) and check for a match under
+/// `case_folding`.
+#[derive(Debug)]
+pub(super) struct WindowHitVerifier {
+    case_folding: CaseFolding,
+    pattern: WindowPattern,
+    /// Lowest token ID in `complete`.
+    first_token: Token,
+    /// `complete[token - first_token]` is true iff `token` contains the whole
+    /// pattern (a direct `0 -> sink` edge), needing no window check.
+    complete: Vec<bool>,
+}
+
+impl WindowHitVerifier {
+    fn new(
+        graph: &GeneralGraph,
+        edges: &[GraphEdge<'_>],
+        cut: &[u32],
+        pattern: &[u8],
+        case_folding: CaseFolding,
+    ) -> Self {
+        let sink = graph.sink();
+        let compiled = WindowPattern::new(pattern, case_folding);
+
+        let Some((first_token, last_token)) = cut
+            .iter()
+            .filter_map(|&at| token_bounds(&edges[at as usize]))
+            .reduce(|(lo, hi), (first, last)| (lo.min(first), hi.max(last)))
+        else {
+            return Self {
+                case_folding,
+                pattern: compiled,
+                first_token: 0,
+                complete: Vec::new(),
+            };
+        };
+
+        let span = usize::from(last_token - first_token) + 1;
+        let mut complete = Vec::new();
+        for &at in cut {
+            let edge = &edges[at as usize];
+            if edge.from == SOURCE && edge.to == sink {
+                if complete.is_empty() {
+                    complete.resize(span, false);
+                }
+                for_each_token(edge, |tok| {
+                    complete[usize::from(tok - first_token)] = true;
+                });
+            }
+        }
+
+        Self {
+            case_folding,
+            pattern: compiled,
+            first_token,
+            complete,
+        }
+    }
+
+    #[inline]
+    fn is_complete(&self, token: Token) -> bool {
+        let idx = usize::from(token.wrapping_sub(self.first_token));
+        self.complete.get(idx).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn check(
+        &self,
+        dict: CompactDictionaryView<'_>,
+        codes: &[Token],
+        row_start: usize,
+        row_end: usize,
+        hit_code_index: usize,
+    ) -> bool {
+        let hit = codes[hit_code_index];
+        if usize::from(hit) >= dict.num_tokens() {
+            return false;
+        }
+        if self.is_complete(hit) {
+            return true;
+        }
+        let pat = &self.pattern;
+        let need = pat.max_match_bytes.saturating_sub(1);
+        let num_tokens = dict.num_tokens();
+
+        let mut start = hit_code_index;
+        let mut before = 0usize;
+        while start > row_start && before < need {
+            let code = codes[start - 1];
+            if usize::from(code) >= num_tokens {
+                break;
+            }
+            before += dict.token_len(code);
+            start -= 1;
+        }
+
+        let mut end = hit_code_index + 1;
+        let mut after = 0usize;
+        while end < row_end && after < need {
+            let code = codes[end];
+            if usize::from(code) >= num_tokens {
+                break;
+            }
+            after += dict.token_len(code);
+            end += 1;
+        }
+
+        let total = before + dict.token_len(hit) + after;
+        if total < pat.bytes.len() {
+            return false;
+        }
+
+        let mut stack = [0u8; 256];
+        if total <= stack.len() {
+            let mut offset = 0usize;
+            for &code in &codes[start..end] {
+                let tok = dict.token(code);
+                stack[offset..offset + tok.len()].copy_from_slice(tok);
+                offset += tok.len();
+            }
+            window_contains(&stack[..total], pat, self.case_folding)
+        } else {
+            let mut heap = Vec::with_capacity(total);
+            for &code in &codes[start..end] {
+                heap.extend_from_slice(dict.token(code));
+            }
+            window_contains(&heap, pat, self.case_folding)
+        }
+    }
+}
+
+/// Checks whether `haystack` contains `pat` under `case_folding`.
+#[inline]
+fn window_contains(haystack: &[u8], pat: &WindowPattern, case_folding: CaseFolding) -> bool {
+    let needle = pat.bytes.as_slice();
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    match case_folding {
+        CaseFolding::Exact => memchr::memmem::find(haystack, needle).is_some(),
+        CaseFolding::Ascii => {
+            let last_start = haystack.len() - needle.len();
+            let search = &haystack[..=last_start];
+            match pat.num_first_bytes {
+                1 => memchr::memchr_iter(pat.first_bytes[0], search)
+                    .any(|pos| haystack[pos..pos + needle.len()].eq_ignore_ascii_case(needle)),
+                _ => memchr::memchr2_iter(pat.first_bytes[0], pat.first_bytes[1], search)
+                    .any(|pos| haystack[pos..pos + needle.len()].eq_ignore_ascii_case(needle)),
+            }
+        }
+        CaseFolding::UnicodeSimple => {
+            let check_at = |start: usize| matches_unicode_simple_prefix(&haystack[start..], needle);
+            match pat.num_first_bytes {
+                1 => memchr::memchr_iter(pat.first_bytes[0], haystack).any(check_at),
+                2 => memchr::memchr2_iter(pat.first_bytes[0], pat.first_bytes[1], haystack)
+                    .any(check_at),
+                _ => memchr::memchr3_iter(
+                    pat.first_bytes[0],
+                    pat.first_bytes[1],
+                    pat.first_bytes[2],
+                    haystack,
+                )
+                .any(check_at),
+            }
+        }
+    }
+}
+
+/// Whether `haystack` starts with a spelling of lowercased ASCII `needle` under
+/// [`CaseFolding::UnicodeSimple`].
+#[inline]
+fn matches_unicode_simple_prefix(haystack: &[u8], needle: &[u8]) -> bool {
+    let mut hi = 0usize;
+    for &expected in needle {
+        let Some(&b) = haystack.get(hi) else {
+            return false;
+        };
+        if b.to_ascii_lowercase() == expected {
+            hi += 1;
+        } else if expected == b's' && b == 0xC5 && haystack.get(hi + 1) == Some(&0xBF) {
+            hi += 2;
+        } else if expected == b'k'
+            && b == 0xE2
+            && haystack.get(hi + 1) == Some(&0x84)
+            && haystack.get(hi + 2) == Some(&0xAA)
+        {
+            hi += 3;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -397,7 +720,7 @@ pub(super) mod tests {
             from: SOURCE,
             to: 1,
         };
-        HitVerifier {
+        HitVerifier::Exact(ExactHitVerifier {
             nodes: vec![Node::default(); 1],
             edges: TokenEdges {
                 first_token: 0,
@@ -406,7 +729,7 @@ pub(super) mod tests {
                 listed: Vec::new(),
             },
             overlaps: Vec::new(),
-        }
+        })
     }
 
     #[test]
