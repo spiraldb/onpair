@@ -26,7 +26,7 @@ pub(crate) const MAX_ENUMERATED_TOKENS: usize = 512;
 /// Most tokens a one-byte overlap lists. Every token ending with the pattern's
 /// first byte has one, so these overlaps are large, and the lower cap lets their
 /// pass over the dictionary stop early.
-const MAX_SINGLE_BYTE_TOKENS: usize = 16;
+pub(super) const MAX_SINGLE_BYTE_TOKENS: usize = 16;
 
 /// Count marking an overlap whose tokens exceeded the cap.
 const UNENUMERATED: usize = MAX_ENUMERATED_TOKENS + 1;

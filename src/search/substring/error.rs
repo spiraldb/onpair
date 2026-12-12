@@ -9,7 +9,7 @@ use std::fmt;
 pub enum ContainsError {
     /// The pattern is longer than the chosen implementation supports.
     PatternTooLong {
-        /// Actual pattern length in bytes.
+        /// Pattern length in bytes, including any case-folding expansion.
         length: usize,
         /// Maximum supported length in bytes.
         max: usize,

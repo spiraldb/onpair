@@ -766,3 +766,88 @@ fn unicode_simple_scan_rejects_non_ascii() {
     .unwrap_err();
     assert_eq!(err, ContainsError::NonAsciiPattern);
 }
+
+#[test]
+fn longer_token_does_not_hide_a_shorter_greedy_match() {
+    use crate::search::CaseFolding;
+    let dict = crate::test_corpus::complete_dictionary(&[b"a1x"]);
+    let view = dict.as_view();
+    let codes = tokenize(b"a1", view);
+    for mode in [CaseFolding::Ascii, CaseFolding::UnicodeSimple] {
+        let scan = ContainsScan::new_sampled_with_case_folding(b"A1", mode, view, &codes).unwrap();
+        let mut rows = Vec::new();
+        scan.scan(&codes, &[0u32, 2], &mut rows);
+        assert_eq!(rows, [0], "{mode:?}");
+    }
+}
+
+#[test]
+fn deep_branching_graph_accepts_maximum_pattern() {
+    use crate::search::CaseFolding;
+    let dict = crate::test_corpus::complete_dictionary(&[]);
+    let view = dict.as_view();
+    let mut pattern = vec![b'b'; ContainsScan::MAX_PATTERN_LEN - 1];
+    pattern[1] = b's';
+    let codes = tokenize(b"bSs", view);
+    let scan = ContainsScan::new_sampled_with_case_folding(
+        &pattern,
+        CaseFolding::UnicodeSimple,
+        view,
+        &codes,
+    )
+    .unwrap();
+    assert!(scan.probe_cover().is_some());
+}
+
+#[test]
+fn unicode_intermediate_nodes_preserve_the_minimum_frequency_cut() {
+    use crate::search::CaseFolding;
+    let dict = crate::test_corpus::complete_dictionary(&[]);
+    let view = dict.as_view();
+    let mut codes = tokenize("K".as_bytes(), view).repeat(100);
+    codes.extend(tokenize(b"1", view).repeat(50));
+    codes.extend(tokenize(b"2", view));
+    let freqs = TokenFrequencyIndex::build(&codes, view.num_tokens()).unwrap();
+    let scan = ContainsScan::new_with_case_folding(
+        b"k12",
+        CaseFolding::UnicodeSimple,
+        view,
+        freqs.as_view(),
+    )
+    .unwrap();
+    assert_eq!(scan.expected_hits(freqs.as_view()).unwrap(), 1);
+}
+
+/// Vary the cut by changing the frequency index. Every position of a split
+/// UTF-8 spelling must work as an anchor, in either direction.
+#[test]
+fn unicode_cut_inside_a_character_matches_in_both_directions() {
+    use crate::search::CaseFolding;
+    let dict = crate::test_corpus::complete_dictionary(&[]);
+    let view = dict.as_view();
+    let rows = [
+        "xſK!", "xSK!", "Xſk!", "xxsk!!", "xšK!", "xſ™!", "ſK!", "xſK", "xſ", "K!",
+    ];
+    let mut codes = Vec::new();
+    let mut offsets = vec![0u32];
+    for row in rows {
+        codes.extend(tokenize(row.as_bytes(), view));
+        offsets.push(codes.len() as u32);
+    }
+    for &rare in "xſK!".as_bytes() {
+        let sample: Vec<_> = (0u16..256)
+            .filter(|&id| id != u16::from(rare) && !matches!(id as u8, b'K' | b'S' | b'k' | b's'))
+            .collect();
+        let index = TokenFrequencyIndex::build(&sample, view.num_tokens()).unwrap();
+        let scan = ContainsScan::new_with_case_folding(
+            b"XSK!",
+            CaseFolding::UnicodeSimple,
+            view,
+            index.as_view(),
+        )
+        .unwrap();
+        let mut got = Vec::new();
+        scan.scan(&codes, &offsets, &mut got);
+        assert_eq!(got, [0, 1, 2, 3], "rare byte {rare}");
+    }
+}

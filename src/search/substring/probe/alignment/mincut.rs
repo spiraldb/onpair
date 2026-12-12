@@ -33,7 +33,7 @@ pub(crate) struct MinCut<'a> {
 }
 
 enum Solver {
-    /// Linear-time tree DP when internal edges form a forest (out-degree <= 1).
+    /// Linear-time tree DP when internal edges form a forest (at most one distinct successor).
     Forest(ForestSolver),
     /// Dinic max-flow / min-cut for general DAGs (case-insensitive / multi-pattern).
     General(DinicSolver),
@@ -80,7 +80,6 @@ impl<'a> MinCut<'a> {
         let node_count = usize::from(sink) + 1;
         let mut parent = vec![0u16; node_count];
         let mut forced_source = vec![false; node_count];
-        let mut has_internal = vec![false; node_count];
         let mut is_forest = true;
 
         for edge in edges {
@@ -100,11 +99,13 @@ impl<'a> MinCut<'a> {
                     forced_source[usize::from(to)] = true;
                 }
             } else if from != 0 && to != sink {
-                if has_internal[usize::from(from)] {
+                // Parallel case variants cross the same cuts. Only distinct
+                // internal successors require the general solver.
+                let successor = &mut parent[usize::from(from)];
+                if *successor != sink && *successor != to {
                     is_forest = false;
                 } else {
-                    has_internal[usize::from(from)] = true;
-                    parent[usize::from(from)] = to;
+                    *successor = to;
                 }
             }
         }
@@ -194,6 +195,7 @@ impl ForestSolver {
         // Direct source-to-sink costs accumulate at the sink and do not affect
         // assignments: those edges must be cut regardless.
         self.delta.fill(0);
+        self.parent_weight.fill(0);
         for (at, edge) in edges.iter().enumerate() {
             if !edge.cuttable() {
                 continue;
@@ -207,7 +209,7 @@ impl ForestSolver {
             } else if to == sink {
                 self.delta[from] += cost;
             } else {
-                self.parent_weight[from] = cost;
+                self.parent_weight[from] += cost;
             }
         }
 
@@ -264,7 +266,8 @@ impl DinicSolver {
             self.adj[v][rev].cap = 0;
         }
 
-        // Dinic's max-flow algorithm.
+        // Reuse the path across augmentations and level graphs.
+        let mut path = Vec::new();
         loop {
             self.level.fill(-1);
             self.level[0] = 0;
@@ -284,46 +287,57 @@ impl DinicSolver {
                 break;
             }
             self.iter.fill(0);
-            while self.dfs(0, sink, INF_CAP) > 0 {}
+            while self.dfs(0, sink, INF_CAP, &mut path) > 0 {}
         }
 
         // Nodes reachable from source in the final residual graph form the
         // inclusion-minimal source side of the minimum cut.
-        self.source_side.fill(false);
-        self.source_side[0] = true;
-        self.queue.clear();
-        self.queue.push_back(0);
-        while let Some(u) = self.queue.pop_front() {
-            for arc in &self.adj[u] {
-                let v = arc.to as usize;
-                if arc.cap > 0 && !self.source_side[v] {
-                    self.source_side[v] = true;
-                    self.queue.push_back(v);
-                }
-            }
+        // The last BFS already computed reachability.
+        for (side, &level) in self.source_side.iter_mut().zip(&self.level) {
+            *side = level >= 0;
         }
         &self.source_side
     }
 
-    fn dfs(&mut self, u: usize, sink: usize, pushed: i64) -> i64 {
-        if u == sink {
-            return pushed;
-        }
-        while self.iter[u] < self.adj[u].len() {
-            let idx = self.iter[u];
-            let arc = self.adj[u][idx];
+    // A path can span the entire pattern. Store each parent and the flow
+    // available at that parent on the heap. Its current arc stays in iter.
+    fn dfs(
+        &mut self,
+        mut u: usize,
+        sink: usize,
+        mut pushed: i64,
+        path: &mut Vec<(usize, i64)>,
+    ) -> i64 {
+        path.clear();
+        loop {
+            if u == sink {
+                for &(from, _) in path.iter() {
+                    let idx = self.iter[from];
+                    let arc = self.adj[from][idx];
+                    self.adj[from][idx].cap -= pushed;
+                    self.adj[arc.to as usize][arc.rev as usize].cap += pushed;
+                }
+                return pushed;
+            }
+            if self.iter[u] == self.adj[u].len() {
+                let Some((parent, prev)) = path.pop() else {
+                    return 0;
+                };
+                u = parent;
+                pushed = prev;
+                self.iter[u] += 1;
+                continue;
+            }
+            let arc = self.adj[u][self.iter[u]];
             let v = arc.to as usize;
             if arc.cap > 0 && self.level[u] + 1 == self.level[v] {
-                let flow = self.dfs(v, sink, pushed.min(arc.cap));
-                if flow > 0 {
-                    self.adj[u][idx].cap -= flow;
-                    self.adj[v][arc.rev as usize].cap += flow;
-                    return flow;
-                }
+                path.push((u, pushed));
+                pushed = pushed.min(arc.cap);
+                u = v;
+            } else {
+                self.iter[u] += 1;
             }
-            self.iter[u] += 1;
         }
-        0
     }
 }
 
@@ -474,6 +488,25 @@ mod tests {
             edge(0, 4, Some(7)),
         ];
         assert_eq!(cut_steps(&edges, 4), vec![(1, 2), (1, 4), (0, 4)]);
+    }
+
+    #[test]
+    fn parallel_edges_share_a_parent_and_sum_their_weights() {
+        let edges = [
+            edge(0, 1, Some(5)),
+            edge(1, 2, Some(3)),
+            edge(1, 2, Some(3)),
+            edge(2, 3, Some(8)),
+        ];
+        let mut solver = MinCut::new(&edges, 3);
+        assert!(matches!(solver.solver, Solver::Forest(_)));
+        for multiplier in [1, 2, 1] {
+            let cost = |e: &Edge<'_>| weight(e) * if e.from == 0 { multiplier } else { 1 };
+            assert_eq!(
+                solver.solve(|at| cost(&edges[at])),
+                exhaustive_cut(&edges, 3, cost)
+            );
+        }
     }
 
     /// A long path exercises the iterative solver without growing the call stack.

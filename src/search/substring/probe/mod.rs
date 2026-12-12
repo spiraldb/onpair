@@ -21,9 +21,13 @@
 //! * at most one *range edge* `i -> n` per node: the tokens that start with the
 //!   rest of the pattern, a contiguous ID range in the sorted dictionary.
 //!
-//! The graph has at most `2n + MAX_TOKEN_SIZE` edges. Finding the alignment edges
+//! For a single exact pattern, the graph has at most `2n + MAX_TOKEN_SIZE` edges. Finding the alignment edges
 //! takes one pass over the dictionary's bytes, and every other edge one binary
 //! search. Without the source and the sink, the greedy edges form a forest.
+//!
+//! Folded patterns use a more general graph. Its positions include intermediate
+//! UTF-8 bytes and its branches follow all the spellings of each character.
+//! Verification starts from a cut edge and matches adjacent tokens byte by byte.
 //!
 //! # Cover
 //!
@@ -33,7 +37,8 @@
 //! covered code in the stream is a *hit* to locate and verify, and each point or
 //! range adds matcher work on every code. `plan` prices both with a cost model per
 //! instruction set, solves a minimum cut on the forest in linear time for a few
-//! edge weightings, and keeps the cheapest cover with its matcher. Alignment edges
+//! edge weightings, and keeps the cheapest cover with its matcher. Graphs with
+//! multiple internal successors use a general minimum cut instead. Alignment edges
 //! with too many tokens to list are never cut.
 //!
 //! # Scan
@@ -162,7 +167,8 @@ struct Prepared {
 }
 
 impl<'d> ContainsScan<'d> {
-    /// Longest supported pattern, in bytes. Pattern offsets are stored as `u16`.
+    /// Longest supported pattern, in bytes, counting the longest possible spelling
+    /// of each character under Unicode simple folding. Offsets are stored as `u16`.
     pub const MAX_PATTERN_LEN: usize = u16::MAX as usize;
 
     /// Prepares a scan for `pattern`.
@@ -286,9 +292,9 @@ impl<'d> ContainsScan<'d> {
             });
         }
         let isa = scan::detect_isa();
-        let graph = GeneralGraph::new(dict, pattern, case_folding)?;
+        let (graph, spelling) = GeneralGraph::new(dict, pattern, case_folding)?;
         let edges: Vec<_> = graph.edges().collect();
-        let plan = plan::select(&edges, graph.sink(), frequencies, isa);
+        let plan = plan::select(&edges, spelling.sink, frequencies, isa);
         debug_assert!(!plan.cover.is_empty(), "empty cover for {pattern:?}");
         Ok(Self {
             dict,
@@ -297,7 +303,7 @@ impl<'d> ContainsScan<'d> {
                 probe_cover: plan.cover,
                 isa,
                 kind: plan.matcher,
-                verifier: HitVerifier::new_window(&graph, &edges, &plan.cut, pattern, case_folding),
+                verifier: HitVerifier::new_general(spelling, &edges, &plan.cut),
                 hit_density: fraction(plan.hits, frequencies.total_frequency()),
             })),
         })

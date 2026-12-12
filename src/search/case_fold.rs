@@ -35,9 +35,8 @@ pub enum CaseFolding {
     /// matching plus U+017F (`ſ`, UTF-8 `C5 BF`) matching `'s'`/`'S'` and
     /// U+212A (`K`, UTF-8 `E2 84 AA`) matching `'k'`/`'K'`.
     ///
-    /// For ASCII patterns over valid UTF-8 rows, this matches the exact
-    /// semantics of Unicode simple case-insensitive regular expressions and
-    /// SQL `ILIKE`. Patterns containing non-ASCII bytes are rejected with
+    /// This is simple folding for literal ASCII patterns against UTF-8 rows.
+    /// Patterns containing non-ASCII bytes are rejected with
     /// [`ContainsError::NonAsciiPattern`].
     UnicodeSimple,
 }
