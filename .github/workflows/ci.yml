@@ -16,15 +16,28 @@ permissions:
   id-token: write
 
 jobs:
-  build:
-    name: Build
-    runs-on: ubuntu-latest
+  build-target:
+    name: Build (${{ matrix.target.name }})
+    # Build, lint, and test on both x86-64 and arm64 so target-specific code
+    # (SIMD kernels, matcher layouts, parse lanes) is exercised in CI.
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - name: x86-64
+            runner: ubuntu-latest
+            fmt: true
+          - name: arm64
+            runner: ubuntu-24.04-arm
+            fmt: false
+    runs-on: ${{ matrix.target.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-rust
       - name: Rust Build
         run: cargo build --all-features --all-targets
       - name: Rust Lint - Format
+        if: matrix.target.fmt
         run: cargo fmt --all --check
       - name: Rust Lint - Clippy
         run: cargo clippy --all-features --all-targets
@@ -33,23 +46,18 @@ jobs:
       - name: Rust Test
         run: cargo test --workspace --all-features
 
-  build-arm64:
-    name: Build (arm64)
-    # Code under `cfg(not(target_arch = "x86_64"))` (the matcher's key
-    # samples and block layout, the parse lane count) compiles on ARM only.
-    # Formatting does not depend on the target, so it stays in Build.
-    runs-on: ubuntu-24.04-arm
+  build:
+    name: Build
+    needs: build-target
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: ./.github/actions/setup-rust
-      - name: Rust Build
-        run: cargo build --all-features --all-targets
-      - name: Rust Lint - Clippy
-        run: cargo clippy --all-features --all-targets
-      - name: Rust Lint - Docs
-        run: cargo doc --no-deps --all-features --document-private-items
-      - name: Rust Test
-        run: cargo test --workspace --all-features
+      - name: Check build targets
+        run: |
+          [ "${{ needs.build-target.result }}" = "success" ] || {
+            echo "Build targets result: ${{ needs.build-target.result }}"
+            exit 1
+          }
 
   msrv:
     name: MSRV
