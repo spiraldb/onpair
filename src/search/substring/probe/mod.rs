@@ -85,7 +85,7 @@ use crate::core::dictionary::{CompactDictionaryView, DictionaryView};
 use crate::core::offset::Offset;
 use crate::core::types::Token;
 use crate::core::validate::{InvalidColumn, panic_malformed};
-use crate::search::CaseFolding;
+use crate::search::FoldingRules;
 use crate::search::index::{TokenFrequencyIndex, TokenFrequencyIndexView};
 use crate::search::substring::ContainsError;
 
@@ -168,7 +168,7 @@ struct Prepared {
 
 impl<'d> ContainsScan<'d> {
     /// Longest supported pattern, in bytes, counting the longest possible spelling
-    /// of each character under Unicode simple folding. Offsets are stored as `u16`.
+    /// of each character under the selected folding rules. Offsets are stored as `u16`.
     pub const MAX_PATTERN_LEN: usize = u16::MAX as usize;
 
     /// Prepares a scan for `pattern`.
@@ -255,29 +255,26 @@ impl<'d> ContainsScan<'d> {
 
     /// Prepares a scan for `pattern` under `case_folding`.
     ///
-    /// For [`CaseFolding::Exact`], delegates to [`new`](Self::new). For
-    /// [`CaseFolding::Ascii`] and [`CaseFolding::UnicodeSimple`], builds a
-    /// case-folded alignment DAG and plans a SIMD [`ProbeCover`] over it.
+    /// Accepts a [`CaseFolding`](crate::search::CaseFolding) preset or custom
+    /// [`FoldingRules`]. Exact rules delegate to [`new`](Self::new).
     ///
     /// # Errors
-    /// As [`new`](Self::new), plus [`ContainsError::NonAsciiPattern`] if
-    /// `case_folding` is [`CaseFolding::UnicodeSimple`] and `pattern` contains
-    /// non-ASCII bytes.
+    /// As [`new`](Self::new) and [`FoldingRules::validate_pattern`]. The length
+    /// limit counts the longest spelling of each byte.
     ///
     /// # Precondition
     /// As [`new`](Self::new).
     pub fn new_with_case_folding(
         pattern: &[u8],
-        case_folding: CaseFolding,
+        case_folding: impl AsRef<FoldingRules>,
         dict: CompactDictionaryView<'d>,
         frequencies: TokenFrequencyIndexView<'_>,
     ) -> Result<Self, ContainsError> {
-        if case_folding == CaseFolding::Exact {
+        let rules = case_folding.as_ref();
+        if rules.is_exact() {
             return Self::new(pattern, dict, frequencies);
         }
-        if case_folding == CaseFolding::UnicodeSimple && !pattern.is_ascii() {
-            return Err(ContainsError::NonAsciiPattern);
-        }
+        rules.validate_pattern(pattern)?;
         if pattern.len() > Self::MAX_PATTERN_LEN {
             return Err(ContainsError::PatternTooLong {
                 length: pattern.len(),
@@ -292,7 +289,7 @@ impl<'d> ContainsScan<'d> {
             });
         }
         let isa = scan::detect_isa();
-        let (graph, spelling) = GeneralGraph::new(dict, pattern, case_folding)?;
+        let (graph, spelling) = GeneralGraph::new(dict, pattern, rules)?;
         let edges: Vec<_> = graph.edges().collect();
         let plan = plan::select(&edges, spelling.sink, frequencies, isa);
         debug_assert!(!plan.cover.is_empty(), "empty cover for {pattern:?}");
@@ -320,13 +317,10 @@ impl<'d> ContainsScan<'d> {
     /// As [`new`](Self::new).
     pub fn new_sampled_with_case_folding(
         pattern: &[u8],
-        case_folding: CaseFolding,
+        case_folding: impl AsRef<FoldingRules>,
         dict: CompactDictionaryView<'d>,
         codes: &[Token],
     ) -> Result<Self, ContainsError> {
-        if case_folding == CaseFolding::Exact {
-            return Self::new_sampled(pattern, dict, codes);
-        }
         let frequencies = sample_frequencies(codes, dict);
         Self::new_with_case_folding(pattern, case_folding, dict, frequencies.as_view())
     }

@@ -4,8 +4,7 @@
 //! General alignment DAG for case-folded substring search.
 //!
 //! Extends [`AlignmentGraph`](super::graph::AlignmentGraph) to patterns whose
-//! positions can branch across multiple byte spellings (ASCII case folding and
-//! Unicode simple case folding `ſ` / `K`).
+//! positions can branch across the byte spellings in [`FoldingRules`].
 //!
 //! Because it produces the same [`Edge`] representation,
 //! [`plan::select`](super::super::plan::select),
@@ -16,7 +15,7 @@ use super::graph::{Edge, EdgeKind};
 use super::starts::{MAX_ENUMERATED_TOKENS, MAX_SINGLE_BYTE_TOKENS, token_at};
 use crate::core::dictionary::{CompactDictionaryView, DictionaryView};
 use crate::core::types::{MAX_TOKEN_SIZE, Token, TokenRange};
-use crate::search::CaseFolding;
+use crate::search::FoldingRules;
 use crate::search::lookup::{narrow, prefix_range};
 use crate::search::substring::ContainsError;
 
@@ -39,7 +38,7 @@ struct OwnedEdge {
 #[derive(Clone, Copy, Debug, Default)]
 struct Step {
     byte: u8,
-    upper: u8,
+    other: u8,
     next: u16,
     // Only a non-ASCII byte can start an alternative, so zero means absent.
     alternative: u8,
@@ -50,7 +49,7 @@ impl Step {
     fn literal(byte: u8, next: u16) -> Self {
         Self {
             byte,
-            upper: byte,
+            other: byte,
             next,
             ..Self::default()
         }
@@ -58,7 +57,7 @@ impl Step {
 
     #[inline]
     fn advance(self, byte: u8) -> Option<u16> {
-        if byte == self.byte || byte == self.upper {
+        if byte == self.byte || byte == self.other {
             Some(self.next)
         } else if self.alternative != 0 && byte == self.alternative {
             Some(self.via)
@@ -69,7 +68,7 @@ impl Step {
 
     fn spellings(self) -> impl Iterator<Item = (u8, u16)> {
         std::iter::once((self.byte, self.next))
-            .chain((self.upper != self.byte).then_some((self.upper, self.next)))
+            .chain((self.other != self.byte).then_some((self.other, self.next)))
             .chain((self.alternative != 0).then_some((self.alternative, self.via)))
     }
 }
@@ -88,19 +87,11 @@ pub(crate) struct Spelling {
     pub(crate) sink: u16,
 }
 
-fn unicode_alternative(byte: u8, mode: CaseFolding) -> &'static [u8] {
-    match (mode, byte.to_ascii_lowercase()) {
-        (CaseFolding::UnicodeSimple, b's') => "ſ".as_bytes(),
-        (CaseFolding::UnicodeSimple, b'k') => "K".as_bytes(),
-        _ => &[],
-    }
-}
-
 impl Spelling {
-    fn new(pattern: &[u8], mode: CaseFolding) -> Result<Self, ContainsError> {
+    fn new(pattern: &[u8], rules: &FoldingRules) -> Result<Self, ContainsError> {
         let length = pattern
             .iter()
-            .map(|&b| unicode_alternative(b, mode).len().max(1))
+            .map(|&b| rules.class(b).width())
             .sum::<usize>();
         let sink = u16::try_from(length).map_err(|_| ContainsError::PatternTooLong {
             length,
@@ -109,13 +100,11 @@ impl Spelling {
         let mut nodes = vec![Position::default(); length + 1];
         let mut from = 0u16;
         for &byte in pattern {
-            let alt = unicode_alternative(byte, mode);
-            let to = from + alt.len().max(1) as u16;
-            let mut forward = Step::literal(byte, to);
-            if mode != CaseFolding::Exact {
-                forward.byte = byte.to_ascii_lowercase();
-                forward.upper = byte.to_ascii_uppercase();
-            }
+            let class = rules.class(byte);
+            let alt = class.alias();
+            let to = from + class.width() as u16;
+            let mut forward = Step::literal(class.key, to);
+            forward.other = class.other;
             let mut backward = Step {
                 next: from,
                 ..forward
@@ -158,9 +147,9 @@ impl GeneralGraph {
     pub(crate) fn new(
         dict: CompactDictionaryView<'_>,
         pattern: &[u8],
-        mode: CaseFolding,
+        rules: &FoldingRules,
     ) -> Result<(Self, Spelling), ContainsError> {
-        let spelling = Spelling::new(pattern, mode)?;
+        let spelling = Spelling::new(pattern, rules)?;
         let mut checked = [false; 256];
         for &byte in pattern {
             if !checked[usize::from(byte)] {
@@ -264,10 +253,10 @@ impl GeneralGraph {
         };
         let first = spelling.nodes[0].forward;
         if first.alternative != 0 {
-            memchr::memchr3_iter(first.byte, first.upper, first.alternative, payload)
+            memchr::memchr3_iter(first.byte, first.other, first.alternative, payload)
                 .for_each(&mut process_hit);
-        } else if first.byte != first.upper {
-            memchr::memchr2_iter(first.byte, first.upper, payload).for_each(&mut process_hit);
+        } else if first.byte != first.other {
+            memchr::memchr2_iter(first.byte, first.other, payload).for_each(&mut process_hit);
         } else {
             memchr::memchr_iter(first.byte, payload).for_each(&mut process_hit);
         }

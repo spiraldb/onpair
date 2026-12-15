@@ -19,7 +19,7 @@ use crate::core::validate::{InvalidColumn, panic_malformed};
 use crate::decoding::{self, OutputTooSmall};
 use crate::search::index::TokenFrequencyIndexView;
 use crate::search::{
-    CaseFolding, ContainsDfa, ContainsError, ContainsScan, FoldedQuery, PrefixQuery, equals,
+    ContainsDfa, ContainsError, ContainsScan, FoldedQuery, FoldingRules, PrefixQuery, equals,
     equals_folded, row_contains, starts_with, starts_with_folded, tokenize,
 };
 
@@ -286,8 +286,7 @@ impl<'a, O: Offset> ColumnView<'a, O> {
     /// prepared once as a [`FoldedQuery`] and matched per row.
     ///
     /// # Errors
-    /// Returns [`ContainsError::NonAsciiPattern`] if `case_folding` is
-    /// [`CaseFolding::UnicodeSimple`] and `needle` contains non-ASCII bytes.
+    /// As [`FoldingRules::validate_pattern`].
     ///
     /// # Panics
     /// Panics with [`InvalidColumn::BadRowOffsets`] if the row offsets decrease or
@@ -295,7 +294,7 @@ impl<'a, O: Offset> ColumnView<'a, O> {
     pub fn rows_equal_to_folded(
         &self,
         needle: &[u8],
-        case_folding: CaseFolding,
+        case_folding: impl AsRef<FoldingRules>,
     ) -> Result<Vec<usize>, ContainsError> {
         let query = FoldedQuery::new(needle, case_folding, self.dict)?;
         Ok(self.select(|codes| equals_folded(codes, &query, self.dict)))
@@ -305,8 +304,7 @@ impl<'a, O: Offset> ColumnView<'a, O> {
     /// prepared once as a [`FoldedQuery`] and matched per row.
     ///
     /// # Errors
-    /// Returns [`ContainsError::NonAsciiPattern`] if `case_folding` is
-    /// [`CaseFolding::UnicodeSimple`] and `prefix` contains non-ASCII bytes.
+    /// As [`FoldingRules::validate_pattern`].
     ///
     /// # Panics
     /// Panics with [`InvalidColumn::BadRowOffsets`] if the row offsets decrease or
@@ -314,7 +312,7 @@ impl<'a, O: Offset> ColumnView<'a, O> {
     pub fn rows_starting_with_folded(
         &self,
         prefix: &[u8],
-        case_folding: CaseFolding,
+        case_folding: impl AsRef<FoldingRules>,
     ) -> Result<Vec<usize>, ContainsError> {
         let query = FoldedQuery::new(prefix, case_folding, self.dict)?;
         Ok(self.select(|codes| starts_with_folded(codes, &query, self.dict)))
@@ -331,7 +329,7 @@ impl<'a, O: Offset> ColumnView<'a, O> {
     pub fn rows_containing_with_scan_folded(
         &self,
         pattern: &[u8],
-        case_folding: CaseFolding,
+        case_folding: impl AsRef<FoldingRules>,
         frequencies: TokenFrequencyIndexView<'_>,
     ) -> Result<Vec<usize>, ContainsError> {
         let scan =
