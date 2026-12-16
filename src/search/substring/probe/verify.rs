@@ -178,13 +178,24 @@ impl TokenEdges {
         self.single.get(at).copied().unwrap_or(NONE)
     }
 
-    /// The cut edges of a `LISTED` token, lazily.
-    fn listed(&self, token: Token) -> impl Iterator<Item = Edge> + '_ {
+    /// Keep the search for multiple candidate edges off the single-edge path.
+    #[inline(never)]
+    fn check_listed(&self, token: Token, passes: impl Fn(Edge) -> bool) -> bool {
         let first = self.listed.partition_point(|&(t, _)| t < token);
         self.listed[first..]
             .iter()
             .take_while(move |&&(t, _)| t == token)
-            .map(|&(_, edge)| edge)
+            .any(|&(_, edge)| passes(edge))
+    }
+
+    #[inline(always)]
+    fn check(&self, token: Token, passes: impl Fn(Edge) -> bool) -> bool {
+        match self.single(token) {
+            NONE => false,
+            COMPLETE => true,
+            LISTED => self.check_listed(token, passes),
+            edge => passes(edge),
+        }
     }
 }
 
@@ -283,18 +294,6 @@ impl HitVerifier {
     }
 }
 
-impl TokenEdges {
-    #[inline(always)]
-    fn check(&self, token: Token, passes: impl Fn(Edge) -> bool) -> bool {
-        match self.single(token) {
-            NONE => false,
-            COMPLETE => true,
-            LISTED => self.listed(token).any(passes),
-            edge => passes(edge),
-        }
-    }
-}
-
 #[derive(Debug)]
 struct TokenWalk {
     nodes: Vec<Node>,
@@ -328,6 +327,7 @@ impl TokenWalk {
 
     /// Walks forward from `node`, starting at `code_index`, until a range-edge token
     /// finishes the pattern. Fails on a mismatch or at `row_end`.
+    #[inline(always)]
     fn forward(
         &self,
         mut node: u16,
@@ -355,6 +355,7 @@ impl TokenWalk {
     /// Walks backward from `node` over the codes before `code_end`, until the source
     /// or a token that ends with the pattern prefix. Fails on a mismatch or at
     /// `row_start`.
+    #[inline(always)]
     fn backward(
         &self,
         mut node: u16,
