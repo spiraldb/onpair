@@ -9,7 +9,7 @@ use std::fmt;
 pub enum ContainsError {
     /// The pattern is longer than the chosen implementation supports.
     PatternTooLong {
-        /// Actual pattern length in bytes.
+        /// Pattern length in bytes, including any case-folding expansion.
         length: usize,
         /// Maximum supported length in bytes.
         max: usize,
@@ -29,6 +29,9 @@ pub enum ContainsError {
         /// The pattern byte without a token.
         byte: u8,
     },
+    /// Case-folded modes require ASCII patterns, but a pattern contained
+    /// non-ASCII bytes.
+    NonAsciiPattern,
 }
 
 impl fmt::Display for ContainsError {
@@ -52,6 +55,9 @@ impl fmt::Display for ContainsError {
                     f,
                     "found no single-byte token for {byte:#04x}; the dictionary is incomplete or unsorted"
                 )
+            }
+            Self::NonAsciiPattern => {
+                write!(f, "Unicode case folding requires ASCII patterns")
             }
         }
     }

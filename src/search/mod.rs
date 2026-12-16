@@ -10,12 +10,18 @@
 //! * Substring per row: build a [`ContainsDfa`], then call [`row_contains`]. It
 //!   takes one step per code, is exact for rows of any tokenization, needs no
 //!   frequency index, and accepts patterns of up to 255 bytes.
-//! * Substring across rows: build a [`ContainsScan`], then call [`ContainsScan::scan`]
-//!   to append the indices of the matching rows. It searches the whole code stream
-//!   for a few rare tokens, with SIMD where available, and is usually faster. It
-//!   plans with a reusable [`index::TokenFrequencyIndex`], or with the token counts
-//!   of a sample of the codes, requires greedily tokenized rows, and accepts
-//!   patterns of up to 65535 bytes.
+//! * Substring across rows: build a [`ContainsScan`] (exact or with
+//!   [`CaseFolding`]), then call [`ContainsScan::scan`] to append the indices of
+//!   the matching rows. It searches the whole code stream for a few rare tokens,
+//!   with SIMD where available, and is usually faster. It plans with a reusable
+//!   [`index::TokenFrequencyIndex`], or with the token counts of a sample of the
+//!   codes, requires greedily tokenized rows, and accepts patterns of up to 65535
+//!   bytes.
+//!
+//! Select a [`CaseFolding`] mode at preparation. If the engine requires
+//! unsupported folding or the pattern fails validation, fall back to its
+//! native matcher. These APIs match literals, without SQL wildcard processing
+//! or locale inference.
 //!
 //! Search requires a dictionary with unique tokens in bytewise-lexicographic order
 //! and all 256 single-byte tokens. Training or full dictionary validation establishes
@@ -25,6 +31,7 @@
 //! with the same dictionary, as [`Parser`](crate::Parser) encodes them. Validating
 //! external buffers does not establish greedy tokenization.
 
+mod case_fold;
 mod equals;
 pub mod index;
 mod lookup;
@@ -32,6 +39,7 @@ mod prefix;
 mod substring;
 mod tokenize;
 
+pub use case_fold::CaseFolding;
 pub use equals::equals;
 pub use lookup::prefix_range;
 pub use prefix::{PrefixQuery, starts_with};

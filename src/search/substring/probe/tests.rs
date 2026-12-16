@@ -613,3 +613,264 @@ fn planned_cost_does_not_exceed_the_frequency_cut() {
         );
     }
 }
+
+/// Reference Unicode case-folded substring check for ASCII patterns.
+fn unicode_folded_contains(
+    haystack: &[u8],
+    ascii_pattern: &[u8],
+    mode: crate::search::CaseFolding,
+) -> bool {
+    use crate::search::CaseFolding;
+    if mode == CaseFolding::Exact {
+        return byte_contains(haystack, ascii_pattern);
+    }
+    let mut folded = Vec::with_capacity(haystack.len());
+    let mut i = 0;
+    while i < haystack.len() {
+        if mode == CaseFolding::UnicodeSimple
+            && i + 1 < haystack.len()
+            && haystack[i] == 0xC5
+            && haystack[i + 1] == 0xBF
+        {
+            folded.push(b's');
+            i += 2;
+        } else if mode == CaseFolding::UnicodeSimpleLower
+            && i + 1 < haystack.len()
+            && haystack[i] == 0xC4
+            && haystack[i + 1] == 0xB0
+        {
+            folded.push(b'i');
+            i += 2;
+        } else if i + 2 < haystack.len()
+            && haystack[i] == 0xE2
+            && haystack[i + 1] == 0x84
+            && haystack[i + 2] == 0xAA
+        {
+            folded.push(b'k');
+            i += 3;
+        } else {
+            folded.push(haystack[i].to_ascii_lowercase());
+            i += 1;
+        }
+    }
+    byte_contains(&folded, &ascii_pattern.to_ascii_lowercase())
+}
+
+#[test]
+fn case_folded_scan_matches_oracle_including_alternating_case_and_unicode() {
+    use crate::search::CaseFolding;
+
+    let rows: Vec<&[u8]> = vec![
+        b"all systems nominal",
+        b"upstream TIMEOUT awaiting headers",
+        b"alternating TiMeOuT and eRrOr and ErRoR",
+        b"Retry budget depleted on node 7",
+        b"unexpected ERROR code 503",
+        "rollbac\u{212A} complete".as_bytes(),
+        "my \u{017F}tatu\u{017F} report".as_bytes(),
+        "\u{017F}\u{212A}\u{0130}p this".as_bytes(),
+        "dotted \u{0130}ndex ready".as_bytes(),
+        "UTF-8 dash \u{2014} and \u{0161} and \u{2122}".as_bytes(),
+        b"",
+    ];
+    let column = compress_rows(&rows);
+    let view = column.view();
+    let freqs = TokenFrequencyIndex::build(view.codes, view.dict.num_tokens()).unwrap();
+
+    for &pattern in &[
+        b"".as_slice(),
+        b"timeout",
+        b"ERROR",
+        b"rollback",
+        b"status",
+        b"skip",
+        b"index",
+        b"s",
+        b"k",
+        b"i",
+        b"missing",
+    ] {
+        for folding in [
+            CaseFolding::Exact,
+            CaseFolding::UnicodeSimple,
+            CaseFolding::UnicodeSimpleLower,
+        ] {
+            let expected: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| unicode_folded_contains(row, pattern, folding).then_some(i))
+                .collect();
+
+            let scan =
+                ContainsScan::new_with_case_folding(pattern, folding, view.dict, freqs.as_view())
+                    .unwrap();
+            let mut got = Vec::new();
+            scan.scan(view.codes, view.row_offsets, &mut got);
+            assert_eq!(got, expected, "{folding:?} pattern {pattern:?}");
+
+            let sampled = ContainsScan::new_sampled_with_case_folding(
+                pattern, folding, view.dict, view.codes,
+            )
+            .unwrap();
+            let mut got_sampled = Vec::new();
+            sampled.scan(view.codes, view.row_offsets, &mut got_sampled);
+            assert_eq!(got_sampled, expected, "sampled {folding:?} {pattern:?}");
+        }
+    }
+}
+
+#[test]
+fn unicode_scan_handles_split_utf8_tokens() {
+    use crate::search::CaseFolding;
+    use crate::test_corpus::complete_dictionary;
+
+    // Force `C5 | BF`, `C4 | B0`, and `E2 | 84 | AA` across token boundaries by
+    // including partial prefixes without the complete multi-byte codepoints.
+    let dict = complete_dictionary(&[b"rollbac", b"statu", b"a\xC5", b"a\xC4", b"\xE2\x84"]);
+    let view = dict.as_view();
+    let rows: &[&[u8]] = &[
+        "rollbac\u{212A}".as_bytes(),
+        "statu\u{017F}".as_bytes(),
+        "a\u{017F}s".as_bytes(),
+        "a\u{0130}i".as_bytes(),
+        "\u{017F}\u{212A}\u{0130}".as_bytes(),
+        "statu\u{0161}".as_bytes(),
+        "rollbac\u{2122}".as_bytes(),
+        b"normal",
+    ];
+    let mut codes = Vec::new();
+    let mut row_offsets = vec![0u32];
+    for &row in rows {
+        codes.extend(tokenize(row, view));
+        row_offsets.push(codes.len() as u32);
+    }
+    let freqs = TokenFrequencyIndex::build(&codes, view.num_tokens()).unwrap();
+
+    for mode in [CaseFolding::UnicodeSimple, CaseFolding::UnicodeSimpleLower] {
+        for &pat in &[
+            b"rollback".as_slice(),
+            b"status",
+            b"ass",
+            b"aii",
+            b"ski",
+            b"ki",
+            b"s",
+            b"k",
+            b"i",
+        ] {
+            let expected: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| unicode_folded_contains(r, pat, mode).then_some(i))
+                .collect();
+            let scan =
+                ContainsScan::new_with_case_folding(pat, mode, view, freqs.as_view()).unwrap();
+            let mut got = Vec::new();
+            scan.scan(&codes, &row_offsets, &mut got);
+            assert_eq!(got, expected, "split utf8 {mode:?} pattern {pat:?}");
+        }
+    }
+}
+
+#[test]
+fn unicode_scan_rejects_non_ascii() {
+    use crate::search::CaseFolding;
+
+    let column = compress_rows(&["café".as_bytes()]);
+    let view = column.view();
+    for mode in [CaseFolding::UnicodeSimple, CaseFolding::UnicodeSimpleLower] {
+        let err = ContainsScan::new_sampled_with_case_folding(
+            "café".as_bytes(),
+            mode,
+            view.dict,
+            view.codes,
+        )
+        .unwrap_err();
+        assert_eq!(err, ContainsError::NonAsciiPattern);
+    }
+}
+
+#[test]
+fn longer_token_does_not_hide_a_shorter_greedy_match() {
+    use crate::search::CaseFolding;
+    let dict = crate::test_corpus::complete_dictionary(&[b"a1x"]);
+    let view = dict.as_view();
+    let codes = tokenize(b"a1", view);
+    for mode in [CaseFolding::UnicodeSimple, CaseFolding::UnicodeSimpleLower] {
+        let scan = ContainsScan::new_sampled_with_case_folding(b"A1", mode, view, &codes).unwrap();
+        let mut rows = Vec::new();
+        scan.scan(&codes, &[0u32, 2], &mut rows);
+        assert_eq!(rows, [0], "{mode:?}");
+    }
+}
+
+#[test]
+fn deep_branching_graph_accepts_maximum_pattern() {
+    use crate::search::CaseFolding;
+    let dict = crate::test_corpus::complete_dictionary(&[]);
+    let view = dict.as_view();
+    let mut pattern = vec![b'b'; ContainsScan::MAX_PATTERN_LEN - 1];
+    pattern[1] = b's';
+    let codes = tokenize(b"bSs", view);
+    let scan = ContainsScan::new_sampled_with_case_folding(
+        &pattern,
+        CaseFolding::UnicodeSimple,
+        view,
+        &codes,
+    )
+    .unwrap();
+    assert!(scan.probe_cover().is_some());
+}
+
+#[test]
+fn unicode_intermediate_nodes_preserve_the_minimum_frequency_cut() {
+    use crate::search::CaseFolding;
+    let dict = crate::test_corpus::complete_dictionary(&[]);
+    let view = dict.as_view();
+    let mut codes = tokenize("K".as_bytes(), view).repeat(100);
+    codes.extend(tokenize(b"1", view).repeat(50));
+    codes.extend(tokenize(b"2", view));
+    let freqs = TokenFrequencyIndex::build(&codes, view.num_tokens()).unwrap();
+    let scan = ContainsScan::new_with_case_folding(
+        b"k12",
+        CaseFolding::UnicodeSimple,
+        view,
+        freqs.as_view(),
+    )
+    .unwrap();
+    assert_eq!(scan.expected_hits(freqs.as_view()).unwrap(), 1);
+}
+
+/// Vary the cut by changing the frequency index. Every position of a split
+/// UTF-8 spelling must work as an anchor, in either direction.
+#[test]
+fn unicode_cut_inside_a_character_matches_in_both_directions() {
+    use crate::search::CaseFolding;
+    let dict = crate::test_corpus::complete_dictionary(&[]);
+    let view = dict.as_view();
+    let rows = [
+        "xſK!", "xSK!", "Xſk!", "xxsk!!", "xšK!", "xſ™!", "ſK!", "xſK", "xſ", "K!",
+    ];
+    let mut codes = Vec::new();
+    let mut offsets = vec![0u32];
+    for row in rows {
+        codes.extend(tokenize(row.as_bytes(), view));
+        offsets.push(codes.len() as u32);
+    }
+    for &rare in "xſK!".as_bytes() {
+        let sample: Vec<_> = (0u16..256)
+            .filter(|&id| id != u16::from(rare) && !matches!(id as u8, b'K' | b'S' | b'k' | b's'))
+            .collect();
+        let index = TokenFrequencyIndex::build(&sample, view.num_tokens()).unwrap();
+        let scan = ContainsScan::new_with_case_folding(
+            b"XSK!",
+            CaseFolding::UnicodeSimple,
+            view,
+            index.as_view(),
+        )
+        .unwrap();
+        let mut got = Vec::new();
+        scan.scan(&codes, &offsets, &mut got);
+        assert_eq!(got, [0, 1, 2, 3], "rare byte {rare}");
+    }
+}
