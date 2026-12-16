@@ -271,35 +271,36 @@ fn training_order<R: Rows + ?Sized>(
 ) -> Vec<u32> {
     let n = rows.num_rows();
     assert!(u32::try_from(n).is_ok(), "more than u32::MAX rows");
+    if n == 0 || total_bytes == 0 || scan_budget == Some(0) {
+        return Vec::new();
+    }
     let Some(budget) = scan_budget else {
         let mut order: Vec<u32> = (0..n as u32).collect();
         shuffle(&mut order, &mut SplitMix64(seed));
         return order;
     };
 
-    let expected_rows = budget as f64 * 1.1 * n as f64 / total_bytes.max(1) as f64;
-    let mut k = (expected_rows.ceil() as usize + 64).min(n);
+    let expected_rows = budget as f64 * 1.1 * n as f64 / total_bytes as f64;
+    let mut k = (expected_rows.ceil() as usize).saturating_add(64).min(n);
     loop {
         let mut rng = SplitMix64(seed);
-        let mut order: Vec<u32> = if k == n {
-            (0..n as u32).collect()
-        } else {
-            // Slice `j` is rows `j * n / k .. (j + 1) * n / k`, never empty as `k < n`.
-            let slice_start = |j: usize| (j as u64 * n as u64 / k as u64) as usize;
-            (0..k)
-                .map(|j| {
-                    let start = slice_start(j);
-                    (start + rng.below(slice_start(j + 1) - start)) as u32
-                })
-                .collect()
-        };
-        shuffle(&mut order, &mut rng);
-
         if k == n {
+            let mut order: Vec<u32> = (0..n as u32).collect();
+            shuffle(&mut order, &mut rng);
             return order;
         }
-        let sampled_bytes: usize = order.iter().map(|&i| rows.row(i as usize).len()).sum();
+        // Slice `j` is rows `j * n / k .. (j + 1) * n / k`, never empty as `k < n`.
+        let slice_start = |j: usize| (j as u64 * n as u64 / k as u64) as usize;
+        let mut order = Vec::with_capacity(k);
+        let mut sampled_bytes = 0usize;
+        for j in 0..k {
+            let start = slice_start(j);
+            let idx = start + rng.below(slice_start(j + 1) - start);
+            sampled_bytes += rows.row(idx).len();
+            order.push(idx as u32);
+        }
         if sampled_bytes > budget {
+            shuffle(&mut order, &mut rng);
             return order;
         }
         k = k.saturating_mul(2).min(n);
@@ -345,8 +346,11 @@ pub(crate) fn train<R: Rows + ?Sized>(rows: &R, cfg: &TrainingConfig) -> TrainRe
     let order = training_order(rows, budget, total_bytes, seed);
 
     let mut builder = DictionaryBuilder::new(cfg, total_bytes);
-    let sample = selected_rows(rows, &order, budget.unwrap_or(usize::MAX));
-    let _ = chunked(sample, COPY_CHUNK, |row| builder.scan(row));
+    let effective_budget = budget.unwrap_or(total_bytes);
+    let sample = selected_rows(rows, &order, effective_budget);
+    let _ = chunked(sample, COPY_CHUNK.min(effective_budget), |row| {
+        builder.scan(row)
+    });
     builder.finish()
 }
 
@@ -363,10 +367,10 @@ fn chunked<'a, B>(
     mut scan: impl FnMut(&[u8]) -> ControlFlow<B>,
 ) -> ControlFlow<B> {
     debug_assert!(u32::try_from(chunk).is_ok());
-    let mut bytes: Vec<u8> = Vec::new();
+    let mut bytes: Vec<u8> = Vec::with_capacity(chunk);
     let mut ends: Vec<u32> = Vec::new();
     for row in rows {
-        if bytes.len() + row.len() > chunk {
+        if !ends.is_empty() && row.len() > chunk.saturating_sub(bytes.len()) {
             flush(&mut bytes, &mut ends, &mut scan)?;
         }
         if row.len() >= chunk {
@@ -438,8 +442,7 @@ impl DictionaryBuilder {
             ThresholdSpec::Fixed(ft) => (ft.value, None),
             ThresholdSpec::Dynamic(_) => {
                 let capacity = dict_capacity - 256;
-                let ctrl =
-                    DynamicThresholdController::new(capacity, budget.unwrap_or(total_bytes));
+                let ctrl = DynamicThresholdController::new(capacity, budget.unwrap_or(total_bytes));
                 (ctrl.get(), Some(ctrl))
             }
         };
@@ -1170,6 +1173,63 @@ pub(crate) mod tests {
         let result = train_strings(&strings, &capped_config(12, 0.15, Some(0)));
         check_base_tokens(result.dict.as_view());
         assert_eq!(result.dict.num_tokens(), 256);
+    }
+
+    #[test]
+    fn training_order_stratifies_and_is_deterministic() {
+        let corpus = make_fixed_length_strings(2000, 32);
+        let raw = make_raw(&corpus);
+        let rows = ArrowRows::new(&raw.data, &raw.offsets);
+        let total_bytes = rows.total_bytes();
+        let budget = total_bytes / 10;
+
+        let order1 = training_order(&rows, Some(budget), total_bytes, 42);
+        let order2 = training_order(&rows, Some(budget), total_bytes, 42);
+        assert_eq!(order1, order2);
+
+        let k = order1.len();
+        assert!(k < rows.num_rows());
+        let mut sorted = order1.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), k, "sampled row ids must be distinct");
+
+        // Every equal slice contains exactly one sampled row.
+        let n = rows.num_rows();
+        let slice_start = |j: usize| (j as u64 * n as u64 / k as u64) as usize;
+        for (j, &id) in sorted.iter().enumerate() {
+            let id = id as usize;
+            assert!(
+                id >= slice_start(j) && id < slice_start(j + 1),
+                "row {id} outside slice {j}"
+            );
+        }
+    }
+
+    #[test]
+    fn training_order_retries_on_skewed_rows_and_skips_empty_inputs() {
+        // All-empty column short-circuits without sampling any rows.
+        let empty: Vec<&[u8]> = vec![b""; 10_000];
+        let raw_empty = make_raw(&empty);
+        let empty_rows = ArrowRows::new(&raw_empty.data, &raw_empty.offsets);
+        assert!(training_order(&empty_rows, Some(0), 0, 42).is_empty());
+        assert!(training_order(&empty_rows, None, 0, 42).is_empty());
+
+        // Heavily skewed column: 99% empty rows, 1% non-empty rows at the end.
+        let mut skewed: Vec<Vec<u8>> = vec![Vec::new(); 2000];
+        for row in skewed.iter_mut().skip(1980) {
+            *row = vec![b'x'; 200];
+        }
+        let raw_skewed = make_raw(&skewed);
+        let skewed_rows = ArrowRows::new(&raw_skewed.data, &raw_skewed.offsets);
+        let total = skewed_rows.total_bytes();
+        let budget = total / 2;
+        let order = training_order(&skewed_rows, Some(budget), total, 42);
+        let sampled_bytes: usize = order
+            .iter()
+            .map(|&i| skewed_rows.row(i as usize).len())
+            .sum();
+        assert!(sampled_bytes > budget || order.len() == skewed_rows.num_rows());
     }
 
     #[test]
