@@ -883,7 +883,7 @@ fn unicode_cut_inside_a_character_matches_in_both_directions() {
 }
 
 #[test]
-fn multi_pattern_scan_matches_oracle() {
+fn multi_pattern_scan_and_scan_if_match_oracle() {
     use crate::search::CaseFolding;
 
     let rows: Vec<&[u8]> = vec![
@@ -938,6 +938,18 @@ fn multi_pattern_scan_matches_oracle() {
             let mut got = Vec::new();
             scan.scan(view.codes, view.row_offsets, &mut got);
             assert_eq!(got, expected, "{folding:?} {patterns:?}");
+
+            // `scan_if` skips excluded rows cleanly.
+            let mut odd_only = Vec::new();
+            scan.scan_if(
+                view.codes,
+                view.row_offsets,
+                |row| row % 2 == 1,
+                &mut odd_only,
+            );
+            let expected_odd: Vec<usize> =
+                expected.iter().copied().filter(|&r| r % 2 == 1).collect();
+            assert_eq!(odd_only, expected_odd, "scan_if {folding:?} {patterns:?}");
         }
     }
 }
@@ -1000,6 +1012,36 @@ fn multi_pattern_matches_oracle_on_random_dictionaries() {
             }
         }
     }
+}
+
+#[test]
+fn scan_if_consults_each_candidate_row_once_across_blocks() {
+    use crate::search::CaseFolding;
+    let dict = crate::test_corpus::complete_dictionary(&[]);
+    let view = dict.as_view();
+    let mut codes = tokenize(&vec![b'a'; 9000], view);
+    codes.extend(tokenize(b"baab", view));
+    // The frequency sample makes 'a' the probe. Its first 8,999 hits fail.
+    let scan = ContainsScan::new_sampled_with_case_folding(
+        b"ab",
+        CaseFolding::UnicodeSimple,
+        view,
+        &tokenize(b"b", view),
+    )
+    .unwrap();
+    let mut calls = Vec::new();
+    let mut got = Vec::new();
+    scan.scan_if(
+        &codes,
+        &[0u32, 9001, 9004],
+        |i| {
+            calls.push(i);
+            i == 0
+        },
+        &mut got,
+    );
+    assert_eq!(got, [0]);
+    assert_eq!(calls, [0, 1]);
 }
 
 #[test]
