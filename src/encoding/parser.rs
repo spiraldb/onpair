@@ -6,14 +6,14 @@
 //! [`Parser::parse`].
 
 use crate::column::Column;
-use crate::core::dictionary::CompactDictionary;
+use crate::core::dictionary::{CompactDictionary, Dictionary};
 use crate::core::offset::Offset;
 use crate::core::types::Token;
-use crate::encoding::config::{Config, Error, TrainingConfig};
+use crate::encoding::config::{Config, Error};
 use crate::encoding::dictionary_matcher::DictionaryMatcher;
 use crate::encoding::lanes::{self, LaneBuffers};
 use crate::encoding::rows::{ArrowRows, Rows};
-use crate::encoding::trainer::{TrainResult, train};
+use crate::encoding::trainer::{TrainingConfig, train};
 
 /// A trained encoder. Holds the [`CompactDictionary`] (cloned into each
 /// [`Column`] so columns are self-contained) and a crate-private, encode-side
@@ -51,9 +51,13 @@ impl Parser {
     /// Train directly from a [`Rows`] input without flattening it first.
     pub fn train_rows<R: Rows + ?Sized>(rows: &R, cfg: Config) -> Self {
         let internal_cfg: TrainingConfig = cfg.into();
-        let TrainResult { dict, lpm } = train(rows, &internal_cfg);
-        // `train` returns a dictionary that is sorted and read-padded by
-        // construction — nothing left to do here.
+        Self::new(train(rows, &internal_cfg))
+    }
+
+    /// Pair a trained dictionary (sorted, complete and read-padded, as
+    /// [`train`] returns it) with the matcher built from it.
+    fn new(dict: CompactDictionary) -> Self {
+        let lpm = DictionaryMatcher::from_dictionary(dict.as_view());
         Self { dict, lpm }
     }
 
@@ -151,8 +155,7 @@ mod tests {
     use crate::core::dictionary::{
         CompactDictionary, CompactDictionaryView, Dictionary, DictionaryView,
     };
-    use crate::encoding::config::{FixedThreshold, ThresholdSpec, TrainingConfig};
-    use crate::encoding::trainer::train;
+    use crate::encoding::trainer::{ThresholdSpec, TrainingConfig, train};
     use crate::{DEFAULT_CONFIG, MaxDictBits};
 
     fn encode_strings<O: Offset>(
@@ -225,12 +228,12 @@ mod tests {
         let raw = make_raw(strings);
         let cfg = TrainingConfig {
             max_dict_bits,
-            threshold: ThresholdSpec::Fixed(FixedThreshold { value: 2 }),
+            threshold: ThresholdSpec::Fixed(2),
             seed: Some(seed),
         };
-        let TrainResult { dict, lpm } = train(&ArrowRows::new(&raw.data, &raw.offsets), &cfg);
-        let (codes, _) = encode_strings(&raw.data, &raw.offsets, &lpm);
-        decode_all(&codes, dict.as_view()) == raw.data
+        let parser = Parser::new(train(&ArrowRows::new(&raw.data, &raw.offsets), &cfg));
+        let (codes, _) = encode_strings(&raw.data, &raw.offsets, &parser.lpm);
+        decode_all(&codes, parser.dict.as_view()) == raw.data
     }
 
     const WIDTHS: &[u8] = &[9, 10, 11, 12, 13, 14, 15, 16];
@@ -284,11 +287,11 @@ mod tests {
         let raw = make_raw(&make_homogeneous_strings(50, 40, b'a'));
         let cfg = TrainingConfig {
             max_dict_bits: 16,
-            threshold: ThresholdSpec::Fixed(FixedThreshold { value: 2 }),
+            threshold: ThresholdSpec::Fixed(2),
             seed: Some(42),
         };
-        let TrainResult { dict: _, lpm } = train(&ArrowRows::new(&raw.data, &raw.offsets), &cfg);
-        let (codes, _) = encode_strings(&raw.data, &raw.offsets, &lpm);
+        let parser = Parser::new(train(&ArrowRows::new(&raw.data, &raw.offsets), &cfg));
+        let (codes, _) = encode_strings(&raw.data, &raw.offsets, &parser.lpm);
         assert!(
             codes.len() < raw.data.len(),
             "parser did not use multi-byte tokens"
