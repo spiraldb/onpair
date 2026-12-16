@@ -279,7 +279,7 @@ unsafe fn avx2_gather_ticks(table: &[u64; 512]) -> u64 {
 
 /// Reusable buffers of the vector parser.
 #[derive(Default)]
-pub(crate) struct VectorBuffers {
+pub(super) struct VectorBuffers {
     /// Codes of all lanes, each lane in its own region.
     codes: Vec<Token>,
     /// Per row of the batch: the code count of its lane at the row's end.
@@ -306,7 +306,7 @@ struct Lanes {
 /// `MAX_TOKEN_SIZE` bytes of `bytes` follow the end of the last row. A lane
 /// that has no rows left stays at the end of its last row, and the AVX2 lanes
 /// read a window there too.
-pub(crate) unsafe fn parse_batch<I: OffsetLike, O: Offset>(
+pub(super) unsafe fn parse_batch<I: OffsetLike, O: Offset>(
     kernel: Kernel,
     matcher: &ImmutableLpm,
     bytes: &[u8],

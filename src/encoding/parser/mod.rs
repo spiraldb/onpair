@@ -3,7 +3,7 @@
 
 //! Parsing: a trained dictionary and rows in, a [`Column`] of codes out.
 //!
-//! [`Parser`] holds the dictionary and a [`ImmutableLpm`] built from it;
+//! [`Parser`] holds the dictionary and an [`ImmutableLpm`] built from it;
 //! [`Parser::train`] runs the trainer first. Each row is encoded greedily:
 //! every code is the longest token that prefixes the rest of the row. The work
 //! is done by:
@@ -151,7 +151,7 @@ impl Parser {
 
 /// Row offsets of a batch: the caller's Arrow offsets, or `usize` offsets
 /// into a batch copy.
-pub(crate) trait OffsetLike: Copy {
+trait OffsetLike: Copy {
     fn to_usize(self) -> usize;
 }
 

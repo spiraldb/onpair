@@ -74,7 +74,7 @@ const fn probes_rows(mode: u8) -> bool {
 
 /// Reusable per-lane buffers.
 #[derive(Default)]
-pub(crate) struct LaneBuffers {
+pub(super) struct LaneBuffers {
     /// Codes of each lane in the current batch.
     codes: [Vec<Token>; MAX_LANES],
     /// Per lane: code count at the end of each row, then one spare slot for
@@ -95,7 +95,7 @@ pub(crate) struct LaneBuffers {
 ///
 /// The caller guarantees a valid Arrow pair: non-empty, monotonic offsets,
 /// last offset `<= bytes.len()`.
-pub(crate) fn parse_arrow<I: Offset, O: Offset>(
+pub(super) fn parse_arrow<I: Offset, O: Offset>(
     matcher: &ImmutableLpm,
     bytes: &[u8],
     offsets: &[I],
@@ -296,7 +296,7 @@ fn parse_arrow_batched_with<I: Offset, O: Offset, const MODE: u8>(
 
 /// Encode any [`Rows`] input. Rows are copied into a contiguous, padded
 /// buffer one batch at a time, so the lanes can read past a row end.
-pub(crate) fn parse_rows<R: Rows + ?Sized, O: Offset>(
+pub(super) fn parse_rows<R: Rows + ?Sized, O: Offset>(
     matcher: &ImmutableLpm,
     rows: &R,
     buffers: &mut LaneBuffers,

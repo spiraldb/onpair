@@ -24,16 +24,16 @@ pub(crate) use immutable::FlatMatcher;
 pub(crate) use immutable::ImmutableLpm;
 pub(crate) use mutable::MutableLpm;
 
+#[cfg(test)]
+use crate::core::dictionary::{CompactDictionaryView, DictionaryView};
+#[cfg(test)]
+use crate::core::types::Token;
+
 /// A mutable lpm holding the tokens of `dict`, and the bytes of each of its
 /// token ids: an independent reference for the immutable lpm, whose ids are the
 /// dictionary's.
 #[cfg(test)]
-pub(crate) fn mutable_lpm(
-    dict: crate::core::dictionary::CompactDictionaryView<'_>,
-) -> (MutableLpm, Vec<Vec<u8>>) {
-    use crate::core::dictionary::DictionaryView;
-    use crate::core::types::Token;
-
+pub(crate) fn mutable_lpm(dict: CompactDictionaryView<'_>) -> (MutableLpm, Vec<Vec<u8>>) {
     let mut matcher = MutableLpm::new();
     let mut tokens: Vec<Vec<u8>> = (0u16..=255).map(|b| vec![b as u8]).collect();
     for id in 0..dict.num_tokens() {
