@@ -44,10 +44,24 @@ type Mask = [u64; BLOCK / 64];
 
 /// Runs `matcher` over every block and appends each verified row once, in
 /// ascending order. `skip_empty` is passed to every `check`.
+#[cfg(test)]
 pub(super) fn run<O: Offset>(
     matcher: &dyn Matcher,
     skip_empty: bool,
     input: ScanInput<'_, O>,
+    out: &mut Vec<usize>,
+) {
+    run_if(matcher, skip_empty, input, |_| true, out);
+}
+
+/// Runs `matcher` over every block and appends each verified row once, in
+/// ascending order, skipping rows for which `include_row(row)` returns `false`
+/// before verifying hits. `skip_empty` is passed to every `check`.
+pub(super) fn run_if<O: Offset>(
+    matcher: &dyn Matcher,
+    skip_empty: bool,
+    input: ScanInput<'_, O>,
+    mut include_row: impl FnMut(usize) -> bool,
     out: &mut Vec<usize>,
 ) {
     let mut resolver = Resolver::new(input);
@@ -59,7 +73,7 @@ pub(super) fn run<O: Offset>(
             // A false result guarantees no hits; true may still mean an empty mask.
             if matcher.check(block, &mut bits, skip_empty) {
                 clear_from(&mut bits, valid);
-                resolver.rows(&bits, at, out);
+                resolver.rows_if(&bits, at, &mut include_row, out);
             }
         },
     );

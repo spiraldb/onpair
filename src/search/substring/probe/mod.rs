@@ -380,6 +380,28 @@ impl<'d> ContainsScan<'d> {
     /// and decreasing offsets may panic with [`InvalidColumn::BadRowOffsets`]. A code
     /// outside the dictionary never matches.
     pub fn scan<O: Offset>(&self, codes: &[Token], row_offsets: &[O], out: &mut Vec<usize>) {
+        self.scan_if(codes, row_offsets, |_| true, out);
+    }
+
+    /// Like [`scan`](Self::scan), but skips any row `i` for which
+    /// `include_row(i)` returns `false` before verifying hits in that row.
+    ///
+    /// The predicate runs at most once per candidate row, in ascending order.
+    /// Useful when combining multiple columns in a disjunction (`OR`) to avoid
+    /// verifying rows already matched by an earlier column or known to be null.
+    ///
+    /// # Panics
+    /// As [`scan`](Self::scan).
+    ///
+    /// # Precondition
+    /// As [`scan`](Self::scan).
+    pub fn scan_if<O: Offset>(
+        &self,
+        codes: &[Token],
+        row_offsets: &[O],
+        mut include_row: impl FnMut(usize) -> bool,
+        out: &mut Vec<usize>,
+    ) {
         let (Some(first), Some(last)) = (row_offsets.first(), row_offsets.last()) else {
             return;
         };
@@ -388,18 +410,23 @@ impl<'d> ContainsScan<'d> {
             panic_malformed(InvalidColumn::BadRowOffsets);
         }
         let prepared = match &self.query {
-            Query::Nothing => return,
             Query::Everything => {
-                out.extend(0..row_offsets.len() - 1);
+                // Every included row contains the empty pattern, even a row without codes.
+                for row in 0..row_offsets.len() - 1 {
+                    if include_row(row) {
+                        out.push(row);
+                    }
+                }
                 return;
             }
+            Query::Nothing => return,
             Query::Scan(prepared) => prepared,
         };
         // Without codes, no row can contain the pattern.
         if first == last {
             return;
         }
-        scan::run(
+        scan::run_if(
             &*prepared.matcher,
             plan::skip_empty_packing(prepared.hit_density, last - first),
             ScanInput {
@@ -408,6 +435,7 @@ impl<'d> ContainsScan<'d> {
                 dict: self.dict,
                 verifier: &prepared.verifier,
             },
+            include_row,
             out,
         );
     }
