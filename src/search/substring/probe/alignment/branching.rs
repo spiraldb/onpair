@@ -82,21 +82,44 @@ pub(crate) struct ByteWalk {
 }
 
 impl ByteWalk {
-    fn new(pattern: &[u8], case_folding: CaseFolding) -> Result<Self, ContainsError> {
-        let length = pattern
-            .iter()
-            .map(|&b| case_folding.class(b).width())
-            .sum::<usize>();
-        let sink = u16::try_from(length).map_err(|_| ContainsError::PatternTooLong {
-            length,
-            max: usize::from(u16::MAX),
-        })?;
-        let mut nodes = vec![Position::default(); length + 1];
+    fn new(patterns: &[&[u8]], case_folding: CaseFolding) -> Result<Self, ContainsError> {
+        // An n-byte spelling adds n - 1 internal nodes. Both endpoints are shared.
+        let mut length = 1usize;
+        for &pattern in patterns {
+            let width = pattern
+                .iter()
+                .map(|&b| case_folding.class(b).width())
+                .sum::<usize>();
+            length += width - 1;
+            if length > usize::from(u16::MAX) {
+                return Err(ContainsError::PatternTooLong {
+                    length,
+                    max: usize::from(u16::MAX),
+                });
+            }
+        }
+        Ok(Self {
+            nodes: vec![Position::default(); length + 1],
+            sink: length as u16,
+        })
+    }
+
+    /// Every internal position belongs to one pattern. Source.forward and
+    /// sink.backward can be reused: verification only ever walks *toward*
+    /// these endpoints. Return the next unused internal ID.
+    fn add(&mut self, pattern: &[u8], case_folding: CaseFolding, mut next: u16) -> u16 {
         let mut from = 0u16;
-        for &byte in pattern {
+        for (index, &byte) in pattern.iter().enumerate() {
             let class = case_folding.class(byte);
             let alt = class.alias;
-            let to = from + class.width() as u16;
+            let first_mid = next;
+            next += alt.len().saturating_sub(1) as u16;
+            let to = if index + 1 == pattern.len() {
+                self.sink
+            } else {
+                next += 1;
+                next - 1
+            };
             let mut forward = Step::literal(class.key, to);
             forward.other = class.other;
             let mut backward = Step {
@@ -105,22 +128,28 @@ impl ByteWalk {
             };
             if !alt.is_empty() {
                 forward.alternative = alt[0];
-                forward.via = from + 1;
+                forward.via = first_mid;
                 backward.alternative = alt[alt.len() - 1];
-                backward.via = to - 1;
+                backward.via = first_mid + (alt.len() - 2) as u16;
                 for (i, pair) in alt.windows(2).enumerate() {
-                    let mid = from + 1 + i as u16;
-                    nodes[usize::from(mid)] = Position {
-                        forward: Step::literal(pair[1], mid + 1),
-                        backward: Step::literal(pair[0], mid - 1),
+                    let mid = first_mid + i as u16;
+                    self.nodes[usize::from(mid)] = Position {
+                        forward: Step::literal(
+                            pair[1],
+                            if mid == backward.via { to } else { mid + 1 },
+                        ),
+                        backward: Step::literal(
+                            pair[0],
+                            if mid == first_mid { from } else { mid - 1 },
+                        ),
                     };
                 }
             }
-            nodes[usize::from(from)].forward = forward;
-            nodes[usize::from(to)].backward = backward;
+            self.nodes[usize::from(from)].forward = forward;
+            self.nodes[usize::from(to)].backward = backward;
             from = to;
         }
-        Ok(Self { nodes, sink })
+        next
     }
 
     #[inline]
@@ -188,15 +217,17 @@ pub(crate) struct BranchingGraph {
 }
 
 impl BranchingGraph {
-    /// Builds an alignment DAG for a nonempty pattern.
+    /// Builds an alignment DAG for nonempty patterns with disjoint internal nodes.
     pub(super) fn new(
         dict: CompactDictionaryView<'_>,
-        pattern: &[u8],
+        patterns: &[&[u8]],
         case_folding: CaseFolding,
     ) -> Result<Self, ContainsError> {
-        let spelling = ByteWalk::new(pattern, case_folding)?;
+        let mut spelling = ByteWalk::new(patterns, case_folding)?;
+        // Every reachable position starts a token lookup. Reuse the first
+        // byte ranges already needed for dictionary validation.
         let mut initial = [None; 256];
-        for &byte in pattern {
+        for &byte in patterns.iter().copied().flatten() {
             if initial[usize::from(byte)].is_none() {
                 let range = prefix_range(dict, &[byte]);
                 if range.is_empty() || dict.token_len(range.begin) != 1 {
@@ -207,21 +238,53 @@ impl BranchingGraph {
         }
         let mut edges = Vec::new();
         let mut reachable = vec![false; spelling.nodes.len()];
-        Self::collect_starts(&mut edges, dict, &spelling, &mut reachable);
         reachable[0] = true;
-        for from in 0..spelling.sink {
-            if reachable[usize::from(from)] {
-                DfsCtx {
-                    dict,
-                    initial: &mut initial,
-                    spelling: &spelling,
-                    from,
-                    edges: &mut edges,
-                    reachable: &mut reachable,
+        let mut first = 1;
+        // Alternatives are sorted by folded byte. Search the dictionary payload
+        // once per first-byte class, keeping only tails compatible with the
+        // group's common prefix. Each alternative still has its own nodes.
+        let same = |a, b| case_folding.class(a).key == case_folding.class(b).key;
+        let mut starts = Vec::new();
+        for group in patterns.chunk_by(|a, b| same(a[0], b[0])) {
+            starts.clear();
+            for (i, &pattern) in group.iter().enumerate() {
+                let next = spelling.add(pattern, case_folding, first);
+                if group.len() > 1 && i == 0 {
+                    let common = pattern
+                        .iter()
+                        .zip(group[group.len() - 1])
+                        .take_while(|&(&a, &b)| same(a, b))
+                        .count();
+                    spelling.for_each_start(dict, |token, tail| {
+                        let mut node = 0;
+                        for &byte in tail.iter().take(common) {
+                            let Some(next) = spelling.advance::<true>(node, byte) else {
+                                return;
+                            };
+                            node = next;
+                        }
+                        starts.push((token, tail.len() as u8));
+                    });
                 }
-                .run_from(from);
+                let cache = (group.len() > 1).then_some(starts.as_slice());
+                Self::collect_starts(&mut edges, dict, &spelling, &mut reachable, cache);
+                for from in std::iter::once(0).chain(first..next) {
+                    if reachable[usize::from(from)] {
+                        DfsCtx {
+                            dict,
+                            initial: &mut initial,
+                            spelling: &spelling,
+                            from,
+                            edges: &mut edges,
+                            reachable: &mut reachable,
+                        }
+                        .run_from(from);
+                    }
+                }
+                first = next;
             }
         }
+        debug_assert_eq!(first, spelling.sink);
         Ok(Self {
             edges,
             walk: spelling,
@@ -252,10 +315,11 @@ impl BranchingGraph {
         dict: CompactDictionaryView<'_>,
         spelling: &ByteWalk,
         reachable: &mut [bool],
+        cache: Option<&[(Token, u8)]>,
     ) {
         let mut overlaps: Vec<(u16, Option<Vec<Token>>)> = Vec::new();
         let mut contained = Vec::new();
-        spelling.for_each_start(dict, |token, tail| {
+        let mut process = |token: Token, tail: &[u8]| {
             let mut node = 0;
             for &byte in tail {
                 let Some(next) = spelling.advance::<true>(node, byte) else {
@@ -287,7 +351,15 @@ impl BranchingGraph {
             } else {
                 overlaps.push((node, Some(vec![token])));
             }
-        });
+        };
+        if let Some(starts) = cache {
+            for &(token, len) in starts {
+                let bytes = dict.token(token);
+                process(token, &bytes[bytes.len() - usize::from(len)..]);
+            }
+        } else {
+            spelling.for_each_start(dict, process);
+        }
         for (to, tokens) in overlaps {
             reachable[usize::from(to)] = true;
             Self::add_start(edges, to, tokens);

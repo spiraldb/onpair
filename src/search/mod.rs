@@ -12,8 +12,9 @@
 //! * Substring per row: build a [`ContainsDfa`], then call [`row_contains`]. It
 //!   takes one step per code, is exact for rows of any tokenization, needs no
 //!   frequency index, and accepts patterns of up to 255 bytes.
-//! * Substring across rows: build a [`ContainsScan`] (exact or with
-//!   [`CaseFolding`]), then call [`ContainsScan::scan`] to append the indices of
+//! * Substring across rows: build a [`ContainsScan`] (single-pattern or
+//!   multi-pattern `OR`, exact or with [`CaseFolding`]), then call
+//!   [`ContainsScan::scan`] to append the indices of
 //!   the matching rows. It searches the whole code stream for a few rare tokens,
 //!   with SIMD where available, and is usually faster. It plans with a reusable
 //!   [`index::TokenFrequencyIndex`], or with the token counts of a sample of the

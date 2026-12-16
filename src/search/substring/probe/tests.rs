@@ -796,11 +796,18 @@ fn longer_token_does_not_hide_a_shorter_greedy_match() {
     let dict = crate::test_corpus::complete_dictionary(&[b"a1x"]);
     let view = dict.as_view();
     let codes = tokenize(b"a1", view);
-    for mode in [CaseFolding::UnicodeSimple, CaseFolding::UnicodeSimpleLower] {
-        let scan = ContainsScan::new_sampled_with_case_folding(b"A1", mode, view, &codes).unwrap();
-        let mut rows = Vec::new();
-        scan.scan(&codes, &[0u32, 2], &mut rows);
-        assert_eq!(rows, [0], "{mode:?}");
+    for mode in [
+        CaseFolding::Exact,
+        CaseFolding::UnicodeSimple,
+        CaseFolding::UnicodeSimpleLower,
+    ] {
+        for patterns in [&[b"a1".as_slice()][..], &[b"a1".as_slice(), b"q"]] {
+            let scan = ContainsScan::new_any_sampled(patterns.iter().copied(), mode, view, &codes)
+                .unwrap();
+            let mut rows = Vec::new();
+            scan.scan(&codes, &[0u32, 2], &mut rows);
+            assert_eq!(rows, [0], "{mode:?}");
+        }
     }
 }
 
@@ -872,5 +879,143 @@ fn unicode_cut_inside_a_character_matches_in_both_directions() {
         let mut got = Vec::new();
         scan.scan(&codes, &offsets, &mut got);
         assert_eq!(got, [0, 1, 2, 3], "rare byte {rare}");
+    }
+}
+
+#[test]
+fn multi_pattern_scan_matches_oracle() {
+    use crate::search::CaseFolding;
+
+    let rows: Vec<&[u8]> = vec![
+        b"all systems nominal",
+        b"upstream TIMEOUT awaiting headers",
+        b"Retry budget depleted on node 7",
+        b"unexpected ERROR code 503",
+        "rollbac\u{212A} triggered".as_bytes(),
+        "my \u{017F}tatus ok".as_bytes(),
+        "dotted \u{0130}ndex ok".as_bytes(),
+        b"eRrOr mixed case",
+        b"",
+    ];
+    let column = compress_rows(&rows);
+    let view = column.view();
+    let freqs = TokenFrequencyIndex::build(view.codes, view.dict.num_tokens()).unwrap();
+
+    let sets: &[&[&[u8]]] = &[
+        &[],
+        &[b""],
+        &[b"error", b""],
+        &[b"error", b"timeout", b"retry"],
+        &[b"rollback", b"status", b"index", b"timeout", b"error"],
+        &[b"err", b"error"],
+        &[b"absent1", b"absent2"],
+    ];
+
+    for &patterns in sets {
+        for folding in [
+            CaseFolding::Exact,
+            CaseFolding::UnicodeSimple,
+            CaseFolding::UnicodeSimpleLower,
+        ] {
+            let expected: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| {
+                    patterns
+                        .iter()
+                        .any(|&p| unicode_folded_contains(row, p, folding))
+                        .then_some(i)
+                })
+                .collect();
+
+            let scan = ContainsScan::new_any(
+                patterns.iter().copied(),
+                folding,
+                view.dict,
+                freqs.as_view(),
+            )
+            .unwrap();
+            let mut got = Vec::new();
+            scan.scan(view.codes, view.row_offsets, &mut got);
+            assert_eq!(got, expected, "{folding:?} {patterns:?}");
+        }
+    }
+}
+
+#[test]
+fn multi_pattern_matches_oracle_on_random_dictionaries() {
+    use crate::search::CaseFolding;
+    use crate::test_corpus::complete_dictionary;
+
+    let mut rng = StdRng::seed_from_u64(0x5EED_CAFE);
+    let alphabet = [
+        "k", "K", "s", "S", "i", "I", "a", "A", "!", "\0", "ſ", "K", "İ", "š", "™",
+    ];
+    let rows: Vec<Vec<u8>> = (0..120)
+        .map(|_| {
+            (0..rng.random_range(0..30))
+                .map(|_| alphabet[rng.random_range(0..alphabet.len())])
+                .collect::<String>()
+                .into_bytes()
+        })
+        .collect();
+    for _ in 0..16 {
+        let mut extra = Vec::new();
+        for row in rows.iter().filter(|r| r.len() >= 2) {
+            let start = rng.random_range(0..row.len() - 1);
+            let len = rng.random_range(2..=(row.len() - start).min(MAX_TOKEN_SIZE));
+            extra.push(&row[start..start + len]);
+        }
+        let dict = complete_dictionary(&extra);
+        let view = dict.as_view();
+        let mut codes = Vec::new();
+        let mut offsets = vec![0u32];
+        for row in &rows {
+            codes.extend(tokenize(row, view));
+            offsets.push(codes.len() as u32);
+        }
+        let patterns: &[&[u8]] = &[b"kSi", b"ksI!", b"KS!", b"ksi", b"Si!", b"skk", b"!\0K"];
+        for mode in [
+            CaseFolding::Exact,
+            CaseFolding::UnicodeSimple,
+            CaseFolding::UnicodeSimpleLower,
+        ] {
+            let expected: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| {
+                    patterns
+                        .iter()
+                        .any(|pat| unicode_folded_contains(row, pat, mode))
+                        .then_some(i)
+                })
+                .collect();
+            for sample in [codes.as_slice(), &[]] {
+                let scan =
+                    ContainsScan::new_any_sampled(patterns.iter().copied(), mode, view, sample)
+                        .unwrap();
+                let mut got = Vec::new();
+                scan.scan(&codes, &offsets, &mut got);
+                assert_eq!(got, expected, "{mode:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_pattern_validates_before_shortcutting() {
+    use crate::search::CaseFolding;
+    let col = compress_rows(&[b"hello"]);
+    let view = col.view();
+    for mode in [CaseFolding::UnicodeSimple, CaseFolding::UnicodeSimpleLower] {
+        for patterns in [
+            [b"".as_slice(), "café".as_bytes()],
+            [b"c".as_slice(), "café".as_bytes()],
+        ] {
+            assert_eq!(
+                ContainsScan::new_any_sampled(patterns, mode, view.dict, view.codes).unwrap_err(),
+                ContainsError::NonAsciiPattern
+            );
+        }
     }
 }
