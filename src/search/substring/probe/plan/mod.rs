@@ -185,7 +185,7 @@ mod tests {
     use super::*;
     use crate::core::types::{MAX_TOKEN_SIZE, Token, TokenRange};
     use crate::search::substring::ContainsScan;
-    use crate::search::substring::probe::alignment::graph::MAX_ENUMERATED_TOKENS;
+    use crate::search::substring::probe::alignment::starts::MAX_ENUMERATED_TOKENS;
 
     /// Builds separated points and ranges with the requested probe counts.
     fn cover(points: usize, ranges: usize) -> ProbeCover {

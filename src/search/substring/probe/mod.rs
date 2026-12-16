@@ -68,7 +68,7 @@ pub use cover::ProbeCover;
 use std::fmt;
 use std::sync::Arc;
 
-use alignment::graph::AlignmentGraph;
+use alignment::Graph;
 use scan::{Isa, Matcher, MatcherKind, ScanInput};
 use verify::HitVerifier;
 
@@ -188,30 +188,6 @@ impl<'d> ContainsScan<'d> {
         Self::new_with_case_folding(pattern, CaseFolding::Exact, dict, frequencies)
     }
 
-    /// Prepares a scan for `pattern`, as [`new`](Self::new) does, with the token
-    /// counts of a sample of `codes`, typically the codes it will scan, for streams
-    /// without a stored [`TokenFrequencyIndex`]. Codes outside `dict` are not
-    /// counted.
-    ///
-    /// The sample grows with the square root of the stream. That suffices because
-    /// planning mostly needs to avoid frequent tokens, and being frequent, they show
-    /// up in a small sample. Ranking rare tokens, to find the best cover, would take
-    /// a far larger one, since halving a count's error takes four times the codes,
-    /// but whichever rare tokens are chosen add few hits.
-    ///
-    /// # Errors
-    /// As [`new`](Self::new), except [`ContainsError::FrequencyIndexMismatch`].
-    ///
-    /// # Precondition
-    /// As [`new`](Self::new).
-    pub fn new_sampled(
-        pattern: &[u8],
-        dict: CompactDictionaryView<'d>,
-        codes: &[Token],
-    ) -> Result<Self, ContainsError> {
-        Self::new_sampled_with_case_folding(pattern, CaseFolding::Exact, dict, codes)
-    }
-
     /// Prepares a scan for `pattern` under `case_folding`.
     ///
     /// # Errors
@@ -242,10 +218,10 @@ impl<'d> ContainsScan<'d> {
             });
         }
         let isa = scan::detect_isa();
-        let (graph, spelling) = AlignmentGraph::new(dict, pattern, case_folding)?;
+        let graph = Graph::new(dict, pattern, case_folding)?;
         // Planning and verification share one list of edges, which the cut indexes.
-        let edges: Vec<_> = graph.edges().collect();
-        let plan = plan::select(&edges, spelling.sink, frequencies, isa);
+        let edges = graph.edges();
+        let plan = plan::select(&edges, graph.sink(), frequencies, isa);
         debug_assert!(!plan.cover.is_empty(), "empty cover for {pattern:?}");
         Ok(Self {
             dict,
@@ -254,10 +230,34 @@ impl<'d> ContainsScan<'d> {
                 probe_cover: plan.cover,
                 isa,
                 kind: plan.matcher,
-                verifier: HitVerifier::new(spelling, &edges, &plan.cut),
+                verifier: HitVerifier::new(&graph, &edges, &plan.cut),
                 hit_density: fraction(plan.hits, frequencies.total_frequency()),
             })),
         })
+    }
+
+    /// Prepares a scan for `pattern`, as [`new`](Self::new) does, with the token
+    /// counts of a sample of `codes`, typically the codes it will scan, for streams
+    /// without a stored [`TokenFrequencyIndex`]. Codes outside `dict` are not
+    /// counted.
+    ///
+    /// The sample grows with the square root of the stream. That suffices because
+    /// planning mostly needs to avoid frequent tokens, and being frequent, they show
+    /// up in a small sample. Ranking rare tokens, to find the best cover, would take
+    /// a far larger one, since halving a count's error takes four times the codes,
+    /// but whichever rare tokens are chosen add few hits.
+    ///
+    /// # Errors
+    /// As [`new`](Self::new), except [`ContainsError::FrequencyIndexMismatch`].
+    ///
+    /// # Precondition
+    /// As [`new`](Self::new).
+    pub fn new_sampled(
+        pattern: &[u8],
+        dict: CompactDictionaryView<'d>,
+        codes: &[Token],
+    ) -> Result<Self, ContainsError> {
+        Self::new_sampled_with_case_folding(pattern, CaseFolding::Exact, dict, codes)
     }
 
     /// Prepares a scan for `pattern` under `case_folding`, sampling token
@@ -275,7 +275,8 @@ impl<'d> ContainsScan<'d> {
         dict: CompactDictionaryView<'d>,
         codes: &[Token],
     ) -> Result<Self, ContainsError> {
-        let frequencies = sample_frequencies(codes, dict);
+        let sample_len = (4 * codes.len().isqrt()).min(codes.len());
+        let frequencies = TokenFrequencyIndex::sample_any(codes, dict.num_tokens(), sample_len);
         Self::new_with_case_folding(pattern, case_folding, dict, frequencies.as_view())
     }
 
@@ -373,12 +374,6 @@ impl fmt::Debug for ContainsScan<'_> {
         }
         debug.finish_non_exhaustive()
     }
-}
-
-/// Samples token frequencies from `codes` for planning a [`ContainsScan`].
-fn sample_frequencies(codes: &[Token], dict: CompactDictionaryView<'_>) -> TokenFrequencyIndex {
-    let sample_len = (4 * codes.len().isqrt()).min(codes.len());
-    TokenFrequencyIndex::sample_any(codes, dict.num_tokens(), sample_len)
 }
 
 /// Rejects a frequency index that counts a different number of tokens than `dict`

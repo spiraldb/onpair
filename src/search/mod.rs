@@ -5,10 +5,8 @@
 //!
 //! Prepare queries once and reuse them across rows or scans:
 //!
-//! * Equality: [`tokenize`](tokenize()) the needle, then call [`equals`](equals());
-//!   for case-folded equality, build a [`FoldedQuery`] and call [`equals_folded`].
-//! * Prefix: build a [`PrefixQuery`], then call [`starts_with`]; for case-folded
-//!   prefixes, build a [`FoldedQuery`] and call [`starts_with_folded`].
+//! * Equality: [`tokenize`](tokenize()) the needle, then call [`equals`](equals()).
+//! * Prefix: build a [`PrefixQuery`], then call [`starts_with`].
 //! * Substring per row: build a [`ContainsDfa`], then call [`row_contains`]. It
 //!   takes one step per code, is exact for rows of any tokenization, needs no
 //!   frequency index, and accepts patterns of up to 255 bytes.
@@ -41,7 +39,7 @@ mod prefix;
 mod substring;
 mod tokenize;
 
-pub use case_fold::{CaseFolding, FoldedQuery, equals_folded, starts_with_folded};
+pub use case_fold::CaseFolding;
 pub use equals::equals;
 pub use lookup::prefix_range;
 pub use prefix::{PrefixQuery, starts_with};

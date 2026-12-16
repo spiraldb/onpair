@@ -19,8 +19,8 @@ use crate::core::validate::{InvalidColumn, panic_malformed};
 use crate::decoding::{self, OutputTooSmall};
 use crate::search::index::TokenFrequencyIndexView;
 use crate::search::{
-    CaseFolding, ContainsDfa, ContainsError, ContainsScan, FoldedQuery, PrefixQuery, equals,
-    equals_folded, row_contains, starts_with, starts_with_folded, tokenize,
+    ContainsDfa, ContainsError, ContainsScan, PrefixQuery, equals, row_contains, starts_with,
+    tokenize,
 };
 
 /// Owned compressed column, produced by [`Column::compress`] /
@@ -280,42 +280,6 @@ impl<'a, O: Offset> ColumnView<'a, O> {
         let mut rows = Vec::new();
         scan.scan(self.codes, self.row_offsets, &mut rows);
         Ok(rows)
-    }
-
-    /// Ascending indices of the rows equal to `needle` under `case_folding`,
-    /// prepared once as a [`FoldedQuery`] and matched per row.
-    ///
-    /// # Errors
-    /// Propagates preparation errors from [`FoldedQuery::new`].
-    ///
-    /// # Panics
-    /// Panics with [`InvalidColumn::BadRowOffsets`] if the row offsets decrease or
-    /// reach past the code stream, as [`row_codes`](Self::row_codes) does.
-    pub fn rows_equal_to_folded(
-        &self,
-        needle: &[u8],
-        case_folding: CaseFolding,
-    ) -> Result<Vec<usize>, ContainsError> {
-        let query = FoldedQuery::new(needle, case_folding, self.dict)?;
-        Ok(self.select(|codes| equals_folded(codes, &query, self.dict)))
-    }
-
-    /// Ascending indices of the rows starting with `prefix` under `case_folding`,
-    /// prepared once as a [`FoldedQuery`] and matched per row.
-    ///
-    /// # Errors
-    /// Propagates preparation errors from [`FoldedQuery::new`].
-    ///
-    /// # Panics
-    /// Panics with [`InvalidColumn::BadRowOffsets`] if the row offsets decrease or
-    /// reach past the code stream, as [`row_codes`](Self::row_codes) does.
-    pub fn rows_starting_with_folded(
-        &self,
-        prefix: &[u8],
-        case_folding: CaseFolding,
-    ) -> Result<Vec<usize>, ContainsError> {
-        let query = FoldedQuery::new(prefix, case_folding, self.dict)?;
-        Ok(self.select(|codes| starts_with_folded(codes, &query, self.dict)))
     }
 
     /// Ascending indices of the rows whose codes satisfy `pred`.

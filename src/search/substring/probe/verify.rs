@@ -6,16 +6,70 @@
 //! A hit token can be on several edges of the alignment graph, but only the edges
 //! of the planner's cut need trying: every occurrence crosses the cut, and its code
 //! there is a hit on a cut edge. For each cut edge `from -> to` the hit token is on,
-//! the verifier walks neighboring tokens forward from `to` and backward from `from`
-//! along the pattern's [`Spelling`] byte transitions until reaching the sink and
-//! source, stopping at the first mismatch or row boundary.
+//! the verifier walks the row in both directions. Branching graphs follow byte
+//! transitions through neighboring tokens. Exact single patterns follow token edges:
+//!
+//! * forward from `to`, matching each next code against the node's greedy edge,
+//!   until a code on the node's range edge completes the pattern;
+//! * backward from `from`, matching each previous code against the edge entering
+//!   the node, until it reaches the source or a token whose suffix starts the pattern.
+//!
+//! Greedy tokenization leaves each walk a single path, and walks stop at the row
+//! boundaries. The hit is confirmed as soon as both walks succeed for one edge.
+//! A token that contains the whole pattern is accepted without walking.
+//!
+//! In a highly repetitive pattern, a token such as a run of one byte can be on an
+//! edge at almost every offset, but a hit is tried only on its cut edges, usually
+//! few.
 
+use super::alignment::{ByteWalk, Graph};
 use crate::core::dictionary::{CompactDictionaryView, DictionaryView};
 use crate::core::types::Token;
-use crate::search::substring::probe::alignment::graph::{Edge as GraphEdge, EdgeKind, Spelling};
+use crate::search::substring::probe::alignment::graph::{
+    AlignmentGraph, Edge as GraphEdge, EdgeKind, Node, Overlap,
+};
 
 /// Pattern offset before any bytes have matched.
 const SOURCE: u16 = 0;
+
+/// A pattern prefix of at most 16 bytes, packed to compare with a token suffix in
+/// one 128-bit operation.
+#[derive(Debug, Clone, Copy)]
+struct PatternPrefix {
+    len: usize,
+    bytes: u128,
+    mask: u128,
+}
+
+impl PatternPrefix {
+    /// Packs a nonempty prefix of at most 16 bytes into a masked integer.
+    fn new(prefix: &[u8]) -> Self {
+        let mut bytes = [0u8; 16];
+        bytes[..prefix.len()].copy_from_slice(prefix);
+        Self {
+            len: prefix.len(),
+            bytes: u128::from_le_bytes(bytes),
+            mask: u128::MAX >> (8 * (16 - prefix.len())),
+        }
+    }
+
+    /// Whether `token` ends with this prefix. A code outside the dictionary does
+    /// not: walks read row codes, which may be malformed.
+    #[inline]
+    fn is_tail_of(&self, dict: CompactDictionaryView<'_>, token: Token) -> bool {
+        if usize::from(token) >= dict.num_tokens() {
+            return false;
+        }
+        let token_len = dict.token_len(token);
+        if token_len < self.len {
+            return false;
+        }
+        // SAFETY: `token` is a valid token ID, checked above. The dictionary
+        // guarantees MAX_TOKEN_SIZE readable bytes at every valid token's pointer.
+        let window = unsafe { dict.token_ptr(token).cast::<u128>().read_unaligned() };
+        (u128::from_le(window) >> (8 * (token_len - self.len))) & self.mask == self.bytes
+    }
+}
 
 /// The endpoints of an alignment-graph edge that lists a token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -24,43 +78,58 @@ struct Edge {
     to: u16,
 }
 
-/// The cut edges each token is on, looked up by token.
+/// The edges each token is on, looked up by token.
 ///
-/// A dense array holds, per token, its only cut edge, `NONE`, or `LISTED`. The cut
-/// edges of a `LISTED` token are in a separate list sorted by token. Real edges have
+/// A dense array holds, per token, one edge or a sentinel. The cut
+/// edges of a `LISTED` token are in a separate list sorted by token: a hit is tried
+/// only on those, while backward walks need only the dense array. Real edges have
 /// `from < to`, so the sentinels cannot be mistaken for them.
 #[derive(Debug, Default)]
 struct TokenEdges {
     /// The token at index zero of the dense arrays.
     first_token: Token,
-    /// One edge or sentinel per token from `first_token` to the last token on a cut edge.
+    /// One edge or sentinel per token from `first_token` to the last token on an edge.
     single: Vec<Edge>,
-    /// Whether each token contains the whole pattern; empty if none does. Only
-    /// `LISTED` tokens consult it: a single edge from the source to the sink already
-    /// passes both walks.
-    complete: Vec<bool>,
     /// The cut edges of `LISTED` tokens, sorted by token.
     listed: Vec<(Token, Edge)>,
 }
 
-/// Sentinel for a token on no cut edge.
+/// Sentinel for a token on no edge.
 const NONE: Edge = Edge { from: 0, to: 0 };
 
-/// Sentinel for a token whose cut edges are in `listed`.
+/// A direct source-to-sink edge belongs to every cut. It wins over all
+/// other edges of the same token, so we never need to list them.
+const COMPLETE: Edge = Edge {
+    from: u16::MAX,
+    to: 0,
+};
+
+/// Sentinel for a token whose edges are in `listed`.
 const LISTED: Edge = Edge {
     from: u16::MAX,
     to: u16::MAX,
 };
 
 impl TokenEdges {
-    /// Indexes the tokens of the cut edges `cut` selects from `edges`.
-    /// `sink` identifies complete matches.
+    /// Indexes the tokens of `edges`, and lists for `LISTED` tokens the edges that
+    /// `cut` indexes. `sink` identifies complete matches. Tokens go straight into the
+    /// dense arrays, so only the cut edges of `LISTED` tokens are sorted.
     fn new(edges: &[GraphEdge<'_>], cut: &[u32], sink: u16) -> Self {
+        Self::index(edges.iter(), edges, cut, sink)
+    }
+
+    // The exact verifier needs every edge for backward walks. Byte walks
+    // only need the cut edges to anchor each hit.
+    fn index<'a>(
+        indexed: impl Iterator<Item = &'a GraphEdge<'a>> + Clone,
+        edges: &[GraphEdge<'_>],
+        cut: &[u32],
+        sink: u16,
+    ) -> Self {
         let complete = Edge {
             from: SOURCE,
             to: sink,
         };
-        let indexed = cut.iter().map(|&at| &edges[at as usize]);
         let Some((first_token, last_token)) = indexed
             .clone()
             .filter_map(token_bounds)
@@ -72,21 +141,16 @@ impl TokenEdges {
         let mut index = Self {
             first_token,
             single: vec![NONE; span],
-            complete: Vec::new(),
             listed: Vec::new(),
         };
         for graph_edge in indexed {
             let edge = endpoints(graph_edge);
             for_each_token(graph_edge, |token| {
                 let at = usize::from(token - first_token);
-                if edge == complete {
-                    if index.complete.is_empty() {
-                        index.complete.resize(span, false);
-                    }
-                    index.complete[at] = true;
-                }
                 let slot = &mut index.single[at];
                 *slot = match *slot {
+                    COMPLETE => COMPLETE,
+                    _ if edge == complete => COMPLETE,
                     NONE => edge,
                     held if held == edge => held,
                     _ => LISTED,
@@ -107,14 +171,7 @@ impl TokenEdges {
         index
     }
 
-    /// Whether `token` contains the whole pattern, which needs no walk to confirm.
-    #[inline]
-    fn contains_whole_pattern(&self, token: Token) -> bool {
-        let at = usize::from(token.wrapping_sub(self.first_token));
-        self.complete.get(at).copied().unwrap_or(false)
-    }
-
-    /// The only cut edge of `token`, `NONE`, or `LISTED`.
+    /// The only edge of `token`, or a sentinel.
     #[inline]
     fn single(&self, token: Token) -> Edge {
         let at = usize::from(token.wrapping_sub(self.first_token));
@@ -149,7 +206,8 @@ fn token_bounds(edge: &GraphEdge<'_>) -> Option<(Token, Token)> {
     }
 }
 
-/// Calls `f` on each token `edge` lists.
+/// Calls `f` on each token `edge` lists. An unenumerated set lists none: its tokens
+/// are recognized by their suffix, through `overlaps`.
 #[inline]
 fn for_each_token(edge: &GraphEdge<'_>, mut f: impl FnMut(Token)) {
     match edge.kind {
@@ -160,29 +218,48 @@ fn for_each_token(edge: &GraphEdge<'_>, mut f: impl FnMut(Token)) {
     }
 }
 
-/// Hit verifier for a [`ContainsScan`](crate::search::ContainsScan).
-///
-/// The hit itself is known to match. Follow its outgoing and incoming
-/// byte positions through neighboring tokens, stopping at the first mismatch.
-/// This requires neither a decoded window nor a search for the match start.
+/// An alignment edge `0 -> k` with `k` below 16, as backward walks check it.
+#[derive(Debug, Clone, Copy)]
+struct OverlapEdge {
+    /// `pattern[..k]`, which its tokens end with.
+    prefix: PatternPrefix,
+    /// Whether its tokens are listed, and so on the edge `0 -> k` in `edges`.
+    listed: bool,
+}
+
+/// Prepared graph walk and the token index for the chosen cut.
 #[derive(Debug)]
 pub(super) struct HitVerifier {
     edges: TokenEdges,
-    spelling: Spelling,
+    walk: Walk,
+}
+
+#[derive(Debug)]
+enum Walk {
+    Tokens(TokenWalk),
+    Bytes(ByteWalk),
 }
 
 impl HitVerifier {
-    /// Compiles cut edges and byte transitions for hit verification.
-    pub(super) fn new(spelling: Spelling, edges: &[GraphEdge<'_>], cut: &[u32]) -> Self {
-        Self {
-            edges: TokenEdges::new(edges, cut, spelling.sink),
-            spelling,
+    pub(super) fn new(graph: &Graph<'_>, edges: &[GraphEdge<'_>], cut: &[u32]) -> Self {
+        match graph {
+            Graph::Exact(graph, pattern) => Self {
+                edges: TokenEdges::new(edges, cut, graph.sink()),
+                walk: Walk::Tokens(TokenWalk::new(graph, pattern)),
+            },
+            Graph::Branching(graph) => {
+                let indexed = cut.iter().map(|&at| &edges[at as usize]);
+                Self {
+                    edges: TokenEdges::index(indexed, edges, cut, graph.walk.sink),
+                    walk: Walk::Bytes(graph.walk.clone()),
+                }
+            }
         }
     }
 
-    /// Whether an occurrence of a compiled pattern within `codes[row_start..row_end]`
-    /// covers the code at `hit`.
-    #[inline]
+    /// Try only the cut edges that contain this token. Every occurrence
+    /// crosses the cut, and direct source-to-sink edges need no walk.
+    #[inline(always)]
     pub(super) fn check(
         &self,
         dict: CompactDictionaryView<'_>,
@@ -192,45 +269,146 @@ impl HitVerifier {
         hit: usize,
     ) -> bool {
         let token = codes[hit];
-        let passes = |Edge { from, to }| {
-            (to == self.spelling.sink || self.walk::<true>(dict, &codes[hit + 1..row_end], to))
-                && (from == SOURCE || self.walk::<false>(dict, &codes[row_start..hit], from))
-        };
-        match self.edges.single(token) {
+        match &self.walk {
+            Walk::Tokens(walk) => self.edges.check(token, |Edge { from, to }| {
+                (to == walk.sink() || walk.forward(to, hit + 1, codes, row_end))
+                    && (from == SOURCE
+                        || walk.backward(from, hit, codes, row_start, dict, &self.edges))
+            }),
+            Walk::Bytes(walk) => self.edges.check(token, |Edge { from, to }| {
+                (to == walk.sink || walk.walk::<true>(dict, &codes[hit + 1..row_end], to))
+                    && (from == SOURCE || walk.walk::<false>(dict, &codes[row_start..hit], from))
+            }),
+        }
+    }
+}
+
+impl TokenEdges {
+    #[inline(always)]
+    fn check(&self, token: Token, passes: impl Fn(Edge) -> bool) -> bool {
+        match self.single(token) {
             NONE => false,
-            LISTED => {
-                self.edges.contains_whole_pattern(token) || self.edges.listed(token).any(passes)
-            }
+            COMPLETE => true,
+            LISTED => self.listed(token).any(passes),
             edge => passes(edge),
         }
     }
+}
 
-    #[inline]
-    fn walk<const FORWARD: bool>(
+#[derive(Debug)]
+struct TokenWalk {
+    nodes: Vec<Node>,
+    overlaps: Vec<Option<OverlapEdge>>,
+}
+
+impl TokenWalk {
+    fn new(graph: &AlignmentGraph, pattern: &[u8]) -> Self {
+        let overlaps = graph
+            .overlaps
+            .iter()
+            .enumerate()
+            .map(|(length, overlap)| {
+                overlap.as_ref().map(|overlap| OverlapEdge {
+                    prefix: PatternPrefix::new(&pattern[..length]),
+                    listed: matches!(overlap, Overlap::Set(_)),
+                })
+            })
+            .collect();
+        Self {
+            nodes: graph.nodes.clone(),
+            overlaps,
+        }
+    }
+
+    /// The offset after the whole pattern.
+    fn sink(&self) -> u16 {
+        // At most `ContainsScan::MAX_PATTERN_LEN`, which fits `u16`.
+        self.nodes.len() as u16
+    }
+
+    /// Walks forward from `node`, starting at `code_index`, until a range-edge token
+    /// finishes the pattern. Fails on a mismatch or at `row_end`.
+    fn forward(
         &self,
-        dict: CompactDictionaryView<'_>,
-        codes: &[Token],
         mut node: u16,
+        mut code_index: usize,
+        codes: &[Token],
+        row_end: usize,
     ) -> bool {
-        let end = if FORWARD { self.spelling.sink } else { SOURCE };
-        for i in 0..codes.len() {
-            let code = codes[if FORWARD { i } else { codes.len() - 1 - i }];
-            if usize::from(code) >= dict.num_tokens() {
-                return false;
+        while code_index < row_end {
+            let code = codes[code_index];
+            let at = &self.nodes[node as usize];
+            if at.range.is_some_and(|range| range.contains(code)) {
+                return true;
             }
-            let token = dict.token(code);
-            for j in 0..token.len() {
-                let byte = token[if FORWARD { j } else { token.len() - 1 - j }];
-                let Some(next) = self.spelling.advance::<FORWARD>(node, byte) else {
-                    return false;
-                };
-                node = next;
-                if node == end {
-                    return true;
+            match at.greedy {
+                Some((step_token, next_node)) if step_token == code => {
+                    node = next_node;
+                    code_index += 1;
                 }
+                _ => return false,
             }
         }
         false
+    }
+
+    /// Walks backward from `node` over the codes before `code_end`, until the source
+    /// or a token that ends with the pattern prefix. Fails on a mismatch or at
+    /// `row_start`.
+    fn backward(
+        &self,
+        mut node: u16,
+        mut code_end: usize,
+        codes: &[Token],
+        row_start: usize,
+        dict: CompactDictionaryView<'_>,
+        edges: &TokenEdges,
+    ) -> bool {
+        // For a given token and internal offset, there is at most one incoming
+        // edge: a greedy edge starts at the offset minus the token length, while an
+        // alignment edge requires a token longer than the offset. Range edges
+        // enter the sink, where backward walks never start.
+        while node != SOURCE {
+            if code_end <= row_start {
+                return false;
+            }
+            let code = codes[code_end - 1];
+            let edge = edges.single(code);
+            // Internal positions are strictly between 0 and the sink, so a
+            // sentinel can never equal the requested target.
+            if edge.to == node {
+                node = edge.from;
+            } else if edge.from == u16::MAX {
+                // LISTED and COMPLETE may both have multiple predecessors.
+                let length = dict.token_len(code) as u16;
+                if length > node {
+                    // The match starts inside this token, so check its suffix.
+                    return self
+                        .overlap(node)
+                        .is_some_and(|overlap| overlap.prefix.is_tail_of(dict, code));
+                }
+                // Length fixes the predecessor; token identity confirms the step.
+                let from = node - length;
+                match self.nodes[from as usize].greedy {
+                    Some((expected, _)) if expected == code => node = from,
+                    _ => return false,
+                }
+            } else {
+                // No listed edge of this token enters `node`, but an unenumerated
+                // alignment edge may: its tokens are not listed.
+                return self.overlap(node).is_some_and(|overlap| {
+                    !overlap.listed && overlap.prefix.is_tail_of(dict, code)
+                });
+            }
+            code_end -= 1;
+        }
+        true
+    }
+
+    /// The alignment edge into `node`, if `node` is an overlap length that has one.
+    #[inline]
+    fn overlap(&self, node: u16) -> Option<&OverlapEdge> {
+        self.overlaps.get(node as usize)?.as_ref()
     }
 }
 
@@ -238,7 +416,6 @@ impl HitVerifier {
 pub(super) mod tests {
     use super::*;
     use crate::core::dictionary::{CompactDictionary, Dictionary};
-    use crate::search::CaseFolding;
     use crate::search::index::TokenFrequencyIndex;
     use crate::search::substring::probe::alignment::graph::AlignmentGraph;
     use crate::search::substring::probe::plan;
@@ -254,14 +431,71 @@ pub(super) mod tests {
             to: 1,
         };
         HitVerifier {
+            walk: Walk::Tokens(TokenWalk {
+                nodes: vec![Node::default(); 1],
+                overlaps: Vec::new(),
+            }),
             edges: TokenEdges {
                 first_token: 0,
                 single: vec![whole; 1 << 16],
-                complete: Vec::new(),
                 listed: Vec::new(),
             },
-            spelling: Spelling::empty_with_sink(1),
         }
+    }
+
+    #[test]
+    fn pattern_prefix_matches_token_suffixes() {
+        for token_len in 1..=16 {
+            for alignment in 0..16 {
+                for last in [false, true] {
+                    let token: Vec<u8> = (0..token_len).map(|i| (i * 67) as u8).collect();
+                    let mut bytes = vec![0xff; alignment];
+                    let mut offsets = vec![0u32];
+                    if alignment != 0 {
+                        offsets.push(alignment as u32);
+                    }
+                    let id = (offsets.len() - 1) as Token;
+                    bytes.extend_from_slice(&token);
+                    offsets.push(bytes.len() as u32);
+                    if !last {
+                        bytes.extend_from_slice(&[0xa5; 16]);
+                        offsets.push(bytes.len() as u32);
+                    }
+                    // Minimum readable padding, with nonzero bytes to ensure
+                    // neither neighboring tokens nor padding affect the match.
+                    let last_start = offsets[offsets.len() - 2] as usize;
+                    bytes.resize(last_start + 16, 0xa5);
+                    let dict = CompactDictionaryView::validate_safety(&bytes, &offsets).unwrap();
+                    for prefix_len in 1..=16 {
+                        let mut prefix = if prefix_len <= token_len {
+                            token[token_len - prefix_len..].to_vec()
+                        } else {
+                            vec![0; prefix_len]
+                        };
+                        assert_eq!(
+                            PatternPrefix::new(&prefix).is_tail_of(dict, id),
+                            token.ends_with(&prefix),
+                        );
+                        for i in 0..prefix_len {
+                            prefix[i] ^= 0x80;
+                            assert_eq!(
+                                PatternPrefix::new(&prefix).is_tail_of(dict, id),
+                                token.ends_with(&prefix),
+                            );
+                            prefix[i] ^= 0x80;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pattern_prefix_rejects_invalid_token_id() {
+        let bytes = [b'a'; 16];
+        let offsets = [0, 1];
+        let dict = CompactDictionaryView::validate_safety(&bytes, &offsets).unwrap();
+        assert!(!PatternPrefix::new(b"a").is_tail_of(dict, 1));
     }
 
     /// Builds a complete dictionary and greedily encodes the fixture rows.
@@ -287,13 +521,12 @@ pub(super) mod tests {
         let (dict, codes, row_offsets) = column(extra, rows);
         let dict = dict.as_view();
         let index = TokenFrequencyIndex::build(&codes, dict.num_tokens()).unwrap();
-        let (graph, spelling) = AlignmentGraph::new(dict, pattern, CaseFolding::Exact).unwrap();
-        let edges: Vec<_> = graph.edges().collect();
+        let graph = Graph::Exact(AlignmentGraph::new(dict, pattern).unwrap(), pattern);
+        let edges = graph.edges();
         let planned = [Isa::Scalar, Isa::Neon, Isa::Avx2, Isa::Avx512Bw]
-            .map(|isa| plan::select(&edges, spelling.sink, index.as_view(), isa).cut);
+            .map(|isa| plan::select(&edges, graph.sink(), index.as_view(), isa).cut);
         for cut in [every_edge(&edges)].into_iter().chain(planned) {
-            let (_, spelling) = AlignmentGraph::new(dict, pattern, CaseFolding::Exact).unwrap();
-            let verifier = HitVerifier::new(spelling, &edges, &cut);
+            let verifier = HitVerifier::new(&graph, &edges, &cut);
             for (row, text) in rows.iter().enumerate() {
                 let (start, end) = (row_offsets[row] as usize, row_offsets[row + 1] as usize);
                 let verified =
@@ -314,9 +547,9 @@ pub(super) mod tests {
     fn assert_last_hit_decides(extra: &[&[u8]], rows: &[&[u8]], pattern: &[u8]) {
         let (dict, codes, row_offsets) = column(extra, rows);
         let dict = dict.as_view();
-        let (graph, spelling) = AlignmentGraph::new(dict, pattern, CaseFolding::Exact).unwrap();
-        let edges: Vec<_> = graph.edges().collect();
-        let verifier = HitVerifier::new(spelling, &edges, &every_edge(&edges));
+        let graph = Graph::Exact(AlignmentGraph::new(dict, pattern).unwrap(), pattern);
+        let edges = graph.edges();
+        let verifier = HitVerifier::new(&graph, &edges, &every_edge(&edges));
         for (row, text) in rows.iter().enumerate() {
             let (start, end) = (row_offsets[row] as usize, row_offsets[row + 1] as usize);
             let verified = start < end && verifier.check(dict, &codes, start, end, end - 1);
@@ -408,7 +641,11 @@ pub(super) mod tests {
     }
 
     /// A failed trial at one hit must not cost the occurrence starting inside
-    /// it: `appappapple` holds `appapple` from its second `app` on.
+    /// it: `appappapple` holds `appapple` from its second `app` on, and the
+    /// first `app` fails on the edge of the pattern's first `app` before the third
+    /// `app` confirms on the edge of its second. A streaming matcher needs a KMP
+    /// back-edge here; the anchored walk tries every hit on every edge instead. Three
+    /// dictionaries parse the row three ways.
     #[test]
     fn overlapping_occurrence_needs_no_back_edge() {
         let rows: &[&[u8]] = &[
@@ -431,7 +668,7 @@ pub(super) mod tests {
     }
 
     /// More than 16 tokens end with `g`, so the one-byte overlap is unenumerated
-    /// and the hit verifier walks bytes directly.
+    /// and the hit verifier checks the token suffix directly.
     #[test]
     fn entry_through_a_set() {
         let tails: Vec<Vec<u8>> = (b'a'..=b'z').map(|b| vec![b, b'g']).collect();
@@ -454,13 +691,8 @@ pub(super) mod tests {
         let mut extra: Vec<&[u8]> = tails.iter().map(Vec::as_slice).collect();
         extra.extend_from_slice(&[b"og", b"le"]);
         let (dict, _, _) = column(&extra, &[]);
-        let (graph, _) =
-            AlignmentGraph::new(dict.as_view(), b"google", CaseFolding::Exact).unwrap();
-        assert!(
-            graph
-                .edges()
-                .any(|e| e.from == 0 && e.to == 2 && matches!(e.kind, EdgeKind::UnenumeratedSet))
-        );
+        let graph = AlignmentGraph::new(dict.as_view(), b"google").unwrap();
+        assert!(matches!(graph.overlaps[2], Some(Overlap::UnenumeratedSet)));
         assert_verifier_decides(
             &extra,
             &[b"zzgoogle", b"zzgoogl", b"google", b"zzgo ogle"],
