@@ -19,7 +19,7 @@ use crate::core::validate::{InvalidColumn, panic_malformed};
 use crate::decoding::{self, OutputTooSmall};
 use crate::search::index::TokenFrequencyIndexView;
 use crate::search::{
-    ContainsDfa, ContainsError, ContainsScan, FoldedQuery, FoldingRules, PrefixQuery, equals,
+    CaseFolding, ContainsDfa, ContainsError, ContainsScan, FoldedQuery, PrefixQuery, equals,
     equals_folded, row_contains, starts_with, starts_with_folded, tokenize,
 };
 
@@ -286,7 +286,7 @@ impl<'a, O: Offset> ColumnView<'a, O> {
     /// prepared once as a [`FoldedQuery`] and matched per row.
     ///
     /// # Errors
-    /// As [`FoldingRules::validate_pattern`].
+    /// Propagates preparation errors from [`FoldedQuery::new`].
     ///
     /// # Panics
     /// Panics with [`InvalidColumn::BadRowOffsets`] if the row offsets decrease or
@@ -294,7 +294,7 @@ impl<'a, O: Offset> ColumnView<'a, O> {
     pub fn rows_equal_to_folded(
         &self,
         needle: &[u8],
-        case_folding: impl AsRef<FoldingRules>,
+        case_folding: CaseFolding,
     ) -> Result<Vec<usize>, ContainsError> {
         let query = FoldedQuery::new(needle, case_folding, self.dict)?;
         Ok(self.select(|codes| equals_folded(codes, &query, self.dict)))
@@ -304,7 +304,7 @@ impl<'a, O: Offset> ColumnView<'a, O> {
     /// prepared once as a [`FoldedQuery`] and matched per row.
     ///
     /// # Errors
-    /// As [`FoldingRules::validate_pattern`].
+    /// Propagates preparation errors from [`FoldedQuery::new`].
     ///
     /// # Panics
     /// Panics with [`InvalidColumn::BadRowOffsets`] if the row offsets decrease or
@@ -312,31 +312,10 @@ impl<'a, O: Offset> ColumnView<'a, O> {
     pub fn rows_starting_with_folded(
         &self,
         prefix: &[u8],
-        case_folding: impl AsRef<FoldingRules>,
+        case_folding: CaseFolding,
     ) -> Result<Vec<usize>, ContainsError> {
         let query = FoldedQuery::new(prefix, case_folding, self.dict)?;
         Ok(self.select(|codes| starts_with_folded(codes, &query, self.dict)))
-    }
-
-    /// Ascending indices of the rows containing `pattern` under `case_folding`,
-    /// found by one [`ContainsScan`] over the whole code stream.
-    ///
-    /// # Errors
-    /// Propagates preparation errors from [`ContainsScan::new_with_case_folding`].
-    ///
-    /// # Panics
-    /// As [`rows_containing_with_scan`](Self::rows_containing_with_scan).
-    pub fn rows_containing_with_scan_folded(
-        &self,
-        pattern: &[u8],
-        case_folding: impl AsRef<FoldingRules>,
-        frequencies: TokenFrequencyIndexView<'_>,
-    ) -> Result<Vec<usize>, ContainsError> {
-        let scan =
-            ContainsScan::new_with_case_folding(pattern, case_folding, self.dict, frequencies)?;
-        let mut rows = Vec::new();
-        scan.scan(self.codes, self.row_offsets, &mut rows);
-        Ok(rows)
     }
 
     /// Ascending indices of the rows whose codes satisfy `pred`.

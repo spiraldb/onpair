@@ -29,8 +29,8 @@ pub enum ContainsError {
         /// The pattern byte without a token.
         byte: u8,
     },
-    /// Rules with UTF-8 aliases require ASCII patterns, but a pattern
-    /// contained non-ASCII bytes.
+    /// [`CaseFolding::UnicodeSimple`](crate::search::CaseFolding::UnicodeSimple)
+    /// requires ASCII patterns, but a pattern contained non-ASCII bytes.
     NonAsciiPattern,
 }
 
@@ -57,7 +57,7 @@ impl fmt::Display for ContainsError {
                 )
             }
             Self::NonAsciiPattern => {
-                write!(f, "folding rules with UTF-8 aliases require ASCII patterns")
+                write!(f, "Unicode simple case folding requires ASCII patterns")
             }
         }
     }

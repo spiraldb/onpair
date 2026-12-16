@@ -12,13 +12,13 @@ use rand::{RngExt, SeedableRng};
 
 use super::alignment::graph::{AlignmentGraph, Edge};
 use super::alignment::mincut::MinCut;
-use super::alignment::starts::tests::check_starts;
 use super::plan::{self, CostModel};
 use super::scan::{MatcherKind, detect_isa};
 use super::{ContainsScan, ProbeCover, Query};
 use crate::ColumnView;
 use crate::core::dictionary::{CompactDictionaryView, Dictionary, DictionaryView};
 use crate::core::types::{MAX_TOKEN_SIZE, Token, TokenRange};
+use crate::search::CaseFolding;
 use crate::search::index::{TokenFrequencyIndex, TokenFrequencyIndexView};
 use crate::search::substring::{ContainsDfa, ContainsError, row_contains};
 use crate::search::tokenize;
@@ -26,9 +26,10 @@ use crate::test_corpus::{byte_contains, compress_rows, dictionary};
 
 fn sink_reachable_avoiding<'g>(
     graph: &'g AlignmentGraph,
+    sink: u16,
     blocked: impl Fn(&Edge<'g>) -> bool,
 ) -> bool {
-    let node_count = usize::from(graph.sink()) + 1;
+    let node_count = usize::from(sink) + 1;
     let mut adjacency = vec![Vec::new(); node_count];
     for edge in graph.edges() {
         adjacency[edge.from as usize].push(edge);
@@ -37,7 +38,7 @@ fn sink_reachable_avoiding<'g>(
     let mut stack = vec![0];
     seen[0] = true;
     while let Some(node) = stack.pop() {
-        if node == graph.sink() as usize {
+        if node == sink as usize {
             return true;
         }
         for edge in &adjacency[node] {
@@ -58,11 +59,11 @@ fn check_graph(
     frequencies: TokenFrequencyIndexView<'_>,
     pattern: &[u8],
 ) {
-    let graph = AlignmentGraph::new(view.dict, pattern).unwrap();
-    assert_eq!(usize::from(graph.sink()), pattern.len());
+    let (graph, spelling) = AlignmentGraph::new(view.dict, pattern, CaseFolding::Exact).unwrap();
+    assert_eq!(usize::from(spelling.sink), pattern.len());
     assert!(graph.edges().all(|edge| edge.from < edge.to));
     assert!(
-        !sink_reachable_avoiding(&graph, Edge::cuttable),
+        !sink_reachable_avoiding(&graph, spelling.sink, Edge::cuttable),
         "a path has no probe: {pattern:?}"
     );
     for edge in graph.edges().filter(Edge::cuttable) {
@@ -91,7 +92,6 @@ fn check(view: ColumnView<'_, u32>, rows: &[&[u8]], patterns: &[&[u8]]) {
             .filter_map(|(row, bytes)| byte_contains(bytes, pattern).then_some(row))
             .collect();
         if !pattern.is_empty() {
-            check_starts(view.dict, pattern);
             check_graph(view, frequencies, pattern);
         }
         check_scan(view, frequencies, pattern, &expected);
@@ -199,8 +199,8 @@ fn longest_pattern_reaches_the_largest_offset() {
     let column = compress_rows(rows);
     let view = column.view();
     let frequencies = TokenFrequencyIndex::build(view.codes, view.dict.num_tokens()).unwrap();
-    let graph = AlignmentGraph::new(view.dict, &pattern).unwrap();
-    assert_eq!(graph.sink(), u16::MAX);
+    let (_, spelling) = AlignmentGraph::new(view.dict, &pattern, CaseFolding::Exact).unwrap();
+    assert_eq!(spelling.sink, u16::MAX);
     assert_eq!(
         view.rows_containing_with_scan(&pattern, frequencies.as_view()),
         Ok(vec![0, 3])
@@ -589,16 +589,17 @@ fn planned_cost_does_not_exceed_the_frequency_cut() {
         b".com/page",
         b"https://www.example.com",
     ] {
-        let graph = AlignmentGraph::new(view.dict, pattern).unwrap();
+        let (graph, spelling) =
+            AlignmentGraph::new(view.dict, pattern, CaseFolding::Exact).unwrap();
         let edges: Vec<_> = graph.edges().collect();
-        let mut solver = MinCut::new(&edges, graph.sink());
+        let mut solver = MinCut::new(&edges, spelling.sink);
         let baseline = ProbeCover::from_edge_cut(
             solver
                 .solve(|at| u64::from(plan::edge_frequency(&edges[at], freq)))
                 .iter()
                 .map(|&at| edges[at as usize]),
         );
-        let plan = plan::select(&edges, graph.sink(), freq, isa);
+        let plan = plan::select(&edges, spelling.sink, freq, isa);
         assert_eq!(plan.hits, plan.cover.frequency(freq));
         let Some(model) = CostModel::of(isa) else {
             assert_eq!(plan.matcher, MatcherKind::Table);

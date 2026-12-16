@@ -3,11 +3,9 @@
 
 //! The alignment graph of a pattern, and its minimum cut.
 //!
-//! `graph` builds the graph, using `starts` to find the tokens an occurrence can
-//! begin inside. `mincut` finds the cheapest cut for given edge weights, whose
-//! edges become the cover, a `ProbeCover`.
+//! `graph` builds the alignment DAG over the pattern's byte spellings.
+//! `mincut` finds the cheapest cut for given edge weights, whose edges become
+//! the cover, a `ProbeCover`.
 
-pub(super) mod general;
 pub(super) mod graph;
 pub(super) mod mincut;
-pub(super) mod starts;

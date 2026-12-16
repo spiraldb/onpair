@@ -20,10 +20,10 @@
 //!   codes, requires greedily tokenized rows, and accepts patterns of up to 65535
 //!   bytes.
 //!
-//! Select a [`CaseFolding`] preset or pass custom [`FoldingRules`] at preparation.
-//! If the engine requires unsupported folding or the pattern fails validation,
-//! fall back to its native matcher. These APIs match literals, without SQL
-//! wildcard processing or locale inference.
+//! Select a [`CaseFolding`] mode at preparation. If the engine requires
+//! unsupported folding or the pattern fails validation, fall back to its
+//! native matcher. These APIs match literals, without SQL wildcard processing
+//! or locale inference.
 //!
 //! Search requires a dictionary with unique tokens in bytewise-lexicographic order
 //! and all 256 single-byte tokens. Training or full dictionary validation establishes
@@ -35,16 +35,14 @@
 
 mod case_fold;
 mod equals;
-mod folding;
 pub mod index;
 mod lookup;
 mod prefix;
 mod substring;
 mod tokenize;
 
-pub use case_fold::{FoldedQuery, equals_folded, starts_with_folded};
+pub use case_fold::{CaseFolding, FoldedQuery, equals_folded, starts_with_folded};
 pub use equals::equals;
-pub use folding::{CaseFolding, FoldingRules, InvalidFoldingRules};
 pub use lookup::prefix_range;
 pub use prefix::{PrefixQuery, starts_with};
 pub use substring::{ContainsDfa, ContainsError, ContainsScan, ProbeCover, row_contains};

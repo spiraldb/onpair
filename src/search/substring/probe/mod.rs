@@ -11,23 +11,16 @@
 //! inside the pattern, and is then the longest token prefixing the rest of the
 //! pattern, or reaches past its end, and then starts with the rest of the pattern.
 //!
-//! Every encoding of an occurrence is therefore a path from `0` to `n` in a small
-//! DAG over the pattern offsets, the *alignment graph*:
+//! Every encoding of an occurrence is therefore a path from `0` to `sink` in a small
+//! DAG over the pattern's byte positions (including intermediate UTF-8 bytes when
+//! [`CaseFolding::UnicodeSimple`] is active), the *alignment graph*:
 //!
 //! * *alignment edges* `0 -> k`: the tokens an occurrence begins inside, which end
-//!   with its first `k` bytes, and `0 -> n`: the tokens that contain it whole;
-//! * at most one *greedy edge* per node: the longest token that prefixes the rest
-//!   of the pattern and ends before `n`;
-//! * at most one *range edge* `i -> n` per node: the tokens that start with the
-//!   rest of the pattern, a contiguous ID range in the sorted dictionary.
-//!
-//! For a single exact pattern, the graph has at most `2n + MAX_TOKEN_SIZE` edges. Finding the alignment edges
-//! takes one pass over the dictionary's bytes, and every other edge one binary
-//! search. Without the source and the sink, the greedy edges form a forest.
-//!
-//! Folded patterns use a more general graph. Its positions include intermediate
-//! UTF-8 bytes and its branches follow all the spellings of each character.
-//! Verification starts from a cut edge and matches adjacent tokens byte by byte.
+//!   with a pattern prefix, and `0 -> sink`: the tokens that contain it whole;
+//! * *greedy edges*: the longest tokens that prefix a suffix of the pattern and
+//!   end before `sink`;
+//! * *range edges* `i -> sink`: the tokens that start with the rest of the
+//!   pattern, a contiguous ID range in the sorted dictionary.
 //!
 //! # Cover
 //!
@@ -36,10 +29,9 @@
 //! least one of them. Any cut is correct, so the choice only affects speed: each
 //! covered code in the stream is a *hit* to locate and verify, and each point or
 //! range adds matcher work on every code. `plan` prices both with a cost model per
-//! instruction set, solves a minimum cut on the forest in linear time for a few
-//! edge weightings, and keeps the cheapest cover with its matcher. Graphs with
-//! multiple internal successors use a general minimum cut instead. Alignment edges
-//! with too many tokens to list are never cut.
+//! instruction set, solves a minimum cut for a few edge weightings, and keeps the
+//! cheapest cover with its matcher. Alignment edges with too many tokens to list
+//! are never cut.
 //!
 //! # Scan
 //!
@@ -76,7 +68,6 @@ pub use cover::ProbeCover;
 use std::fmt;
 use std::sync::Arc;
 
-use alignment::general::GeneralGraph;
 use alignment::graph::AlignmentGraph;
 use scan::{Isa, Matcher, MatcherKind, ScanInput};
 use verify::HitVerifier;
@@ -85,7 +76,7 @@ use crate::core::dictionary::{CompactDictionaryView, DictionaryView};
 use crate::core::offset::Offset;
 use crate::core::types::Token;
 use crate::core::validate::{InvalidColumn, panic_malformed};
-use crate::search::FoldingRules;
+use crate::search::CaseFolding;
 use crate::search::index::{TokenFrequencyIndex, TokenFrequencyIndexView};
 use crate::search::substring::ContainsError;
 
@@ -194,38 +185,7 @@ impl<'d> ContainsScan<'d> {
         dict: CompactDictionaryView<'d>,
         frequencies: TokenFrequencyIndexView<'_>,
     ) -> Result<Self, ContainsError> {
-        if pattern.len() > Self::MAX_PATTERN_LEN {
-            return Err(ContainsError::PatternTooLong {
-                length: pattern.len(),
-                max: Self::MAX_PATTERN_LEN,
-            });
-        }
-        check_frequencies(dict, frequencies)?;
-        if pattern.is_empty() {
-            return Ok(Self {
-                dict,
-                query: Query::Everything,
-            });
-        }
-        let isa = scan::detect_isa();
-        let graph = AlignmentGraph::new(dict, pattern)?;
-        // Planning and verification share one list of edges, which the cut indexes.
-        let edges: Vec<_> = graph.edges().collect();
-        let plan = plan::select(&edges, graph.sink(), frequencies, isa);
-        // The greedy path from the source, closed by a range edge, has only cuttable
-        // edges, so every cut, and with it the cover, is nonempty.
-        debug_assert!(!plan.cover.is_empty(), "empty cover for {pattern:?}");
-        Ok(Self {
-            dict,
-            query: Query::Scan(Arc::new(Prepared {
-                matcher: scan::prepare(isa, plan.matcher, &plan.cover),
-                probe_cover: plan.cover,
-                isa,
-                kind: plan.matcher,
-                verifier: HitVerifier::new(&graph, &edges, &plan.cut, pattern),
-                hit_density: fraction(plan.hits, frequencies.total_frequency()),
-            })),
-        })
+        Self::new_with_case_folding(pattern, CaseFolding::Exact, dict, frequencies)
     }
 
     /// Prepares a scan for `pattern`, as [`new`](Self::new) does, with the token
@@ -249,32 +209,25 @@ impl<'d> ContainsScan<'d> {
         dict: CompactDictionaryView<'d>,
         codes: &[Token],
     ) -> Result<Self, ContainsError> {
-        let frequencies = sample_frequencies(codes, dict);
-        Self::new(pattern, dict, frequencies.as_view())
+        Self::new_sampled_with_case_folding(pattern, CaseFolding::Exact, dict, codes)
     }
 
     /// Prepares a scan for `pattern` under `case_folding`.
     ///
-    /// Accepts a [`CaseFolding`](crate::search::CaseFolding) preset or custom
-    /// [`FoldingRules`]. Exact rules delegate to [`new`](Self::new).
-    ///
     /// # Errors
-    /// As [`new`](Self::new) and [`FoldingRules::validate_pattern`]. The length
+    /// As [`new`](Self::new), plus [`ContainsError::NonAsciiPattern`] for
+    /// non-ASCII patterns under [`CaseFolding::UnicodeSimple`]. The length
     /// limit counts the longest spelling of each byte.
     ///
     /// # Precondition
     /// As [`new`](Self::new).
     pub fn new_with_case_folding(
         pattern: &[u8],
-        case_folding: impl AsRef<FoldingRules>,
+        case_folding: CaseFolding,
         dict: CompactDictionaryView<'d>,
         frequencies: TokenFrequencyIndexView<'_>,
     ) -> Result<Self, ContainsError> {
-        let rules = case_folding.as_ref();
-        if rules.is_exact() {
-            return Self::new(pattern, dict, frequencies);
-        }
-        rules.validate_pattern(pattern)?;
+        case_folding.validate_pattern(pattern)?;
         if pattern.len() > Self::MAX_PATTERN_LEN {
             return Err(ContainsError::PatternTooLong {
                 length: pattern.len(),
@@ -289,7 +242,8 @@ impl<'d> ContainsScan<'d> {
             });
         }
         let isa = scan::detect_isa();
-        let (graph, spelling) = GeneralGraph::new(dict, pattern, rules)?;
+        let (graph, spelling) = AlignmentGraph::new(dict, pattern, case_folding)?;
+        // Planning and verification share one list of edges, which the cut indexes.
         let edges: Vec<_> = graph.edges().collect();
         let plan = plan::select(&edges, spelling.sink, frequencies, isa);
         debug_assert!(!plan.cover.is_empty(), "empty cover for {pattern:?}");
@@ -300,7 +254,7 @@ impl<'d> ContainsScan<'d> {
                 probe_cover: plan.cover,
                 isa,
                 kind: plan.matcher,
-                verifier: HitVerifier::new_general(spelling, &edges, &plan.cut),
+                verifier: HitVerifier::new(spelling, &edges, &plan.cut),
                 hit_density: fraction(plan.hits, frequencies.total_frequency()),
             })),
         })
@@ -317,7 +271,7 @@ impl<'d> ContainsScan<'d> {
     /// As [`new`](Self::new).
     pub fn new_sampled_with_case_folding(
         pattern: &[u8],
-        case_folding: impl AsRef<FoldingRules>,
+        case_folding: CaseFolding,
         dict: CompactDictionaryView<'d>,
         codes: &[Token],
     ) -> Result<Self, ContainsError> {

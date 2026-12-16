@@ -1,32 +1,94 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Equality and prefix matching over compressed codes. Filter the first token
-//! by dictionary range, then stream the row through the prepared byte classes.
+//! Case-folding semantics and equality/prefix matching over compressed codes.
+//!
+//! Filter the first token by dictionary range, then stream the row's bytes
+//! through the prepared byte classes.
 
 use std::panic::{RefUnwindSafe, UnwindSafe};
 
-use super::folding::{ByteClass, CaseFolding, FoldingRules};
 use super::lookup::prefix_range;
 use super::substring::ContainsError;
 use crate::core::dictionary::DictionaryView;
 use crate::core::types::{Token, TokenRange};
 
+/// Case-folding semantics for literal equality, prefix, and substring search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaseFolding {
+    /// Exact byte-for-byte matching.
+    #[default]
+    Exact,
+    /// Match ASCII letters in either case. Other bytes match literally.
+    Ascii,
+    /// Unicode simple folding for ASCII patterns against UTF-8 rows. In
+    /// addition to ASCII case pairs, `ſ` matches `s` and `K` matches `k`.
+    /// Non-ASCII patterns return [`ContainsError::NonAsciiPattern`].
+    UnicodeSimple,
+}
+
+/// All row spellings of one pattern byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ByteClass {
+    /// Canonical byte (lowercased for ASCII letters when folding).
+    pub(super) key: u8,
+    /// Paired case variant, or equal to `key` if none.
+    pub(super) other: u8,
+    /// Optional non-ASCII UTF-8 alias (`ſ` for `'s'`, `K` for `'k'`).
+    pub(super) alias: &'static [u8],
+}
+
+impl ByteClass {
+    #[inline]
+    pub(super) fn width(self) -> usize {
+        self.alias.len().max(1)
+    }
+}
+
+impl CaseFolding {
+    /// Checks whether `pattern` is supported under this folding mode.
+    ///
+    /// # Errors
+    /// Returns [`ContainsError::NonAsciiPattern`] for non-ASCII patterns under
+    /// [`CaseFolding::UnicodeSimple`].
+    pub(super) fn validate_pattern(self, pattern: &[u8]) -> Result<(), ContainsError> {
+        if self == Self::UnicodeSimple && !pattern.is_ascii() {
+            return Err(ContainsError::NonAsciiPattern);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn class(self, byte: u8) -> ByteClass {
+        if self == Self::Exact || !byte.is_ascii_alphabetic() {
+            return ByteClass {
+                key: byte,
+                other: byte,
+                alias: &[],
+            };
+        }
+        let key = byte.to_ascii_lowercase();
+        let other = byte.to_ascii_uppercase();
+        let alias: &'static [u8] = if self == Self::UnicodeSimple {
+            match key {
+                b's' => "\u{017F}".as_bytes(),
+                b'k' => "\u{212A}".as_bytes(),
+                _ => &[],
+            }
+        } else {
+            &[]
+        };
+        ByteClass { key, other, alias }
+    }
+}
+
 /// A needle prepared for [`equals_folded`] or [`starts_with_folded`].
 /// Built once per needle and dictionary, then shared across rows and threads.
 #[derive(Debug, Clone)]
 pub struct FoldedQuery {
-    needle: Needle,
+    classes: Vec<ByteClass>,
     first_ranges: [TokenRange; 3],
     num_first_ranges: usize,
-}
-
-/// Use slice comparisons when the pattern only needs exact or ASCII matching.
-#[derive(Debug, Clone)]
-enum Needle {
-    Exact(Vec<u8>),
-    Ascii(Vec<u8>),
-    Classes(Vec<ByteClass>),
 }
 
 const _: () = {
@@ -35,10 +97,11 @@ const _: () = {
 };
 
 impl FoldedQuery {
-    /// Prepares `needle` under a [`CaseFolding`] preset or custom [`FoldingRules`].
+    /// Prepares `needle` under `case_folding`.
     ///
     /// # Errors
-    /// As [`FoldingRules::validate_pattern`].
+    /// Returns [`ContainsError::NonAsciiPattern`] for non-ASCII needles under
+    /// [`CaseFolding::UnicodeSimple`].
     ///
     /// # Precondition
     /// `dict` is conformant (sorted, unique and complete), as guaranteed by
@@ -46,15 +109,14 @@ impl FoldedQuery {
     /// [`CompactDictionary::validate`](crate::CompactDictionary::validate).
     pub fn new<V: DictionaryView>(
         needle: &[u8],
-        case_folding: impl AsRef<FoldingRules>,
+        case_folding: CaseFolding,
         dict: V,
     ) -> Result<Self, ContainsError> {
-        let rules = case_folding.as_ref();
-        rules.validate_pattern(needle)?;
+        case_folding.validate_pattern(needle)?;
         let mut first_ranges = [TokenRange::EMPTY; 3];
         let mut num_first_ranges = 0;
         if let Some(&byte) = needle.first() {
-            let first = rules.class(byte);
+            let first = case_folding.class(byte);
             let mut push = |byte| {
                 let range = prefix_range(dict, &[byte]);
                 if !range.is_empty() {
@@ -66,30 +128,20 @@ impl FoldedQuery {
             if first.other != first.key {
                 push(first.other);
             }
-            if let Some(&lead) = first.alias().first() {
+            if let Some(&lead) = first.alias.first() {
                 push(lead);
             }
         }
-
-        let needle = if rules.is_exact() || needle.is_empty() {
-            Needle::Exact(needle.to_vec())
-        } else {
-            let ascii = CaseFolding::Ascii.as_ref();
-            if needle.iter().all(|&b| rules.class(b) == ascii.class(b)) {
-                Needle::Ascii(needle.to_vec())
-            } else {
-                Needle::Classes(needle.iter().map(|&b| *rules.class(b)).collect())
-            }
-        };
+        let classes = needle.iter().map(|&b| case_folding.class(b)).collect();
         Ok(Self {
-            needle,
+            classes,
             first_ranges,
             num_first_ranges,
         })
     }
 
     fn matches<const PREFIX: bool, V: DictionaryView>(&self, codes: &[Token], dict: V) -> bool {
-        if matches!(&self.needle, Needle::Exact(bytes) if bytes.is_empty()) {
+        if self.classes.is_empty() {
             return PREFIX || codes.is_empty();
         }
         let Some(&first) = codes.first() else {
@@ -101,11 +153,7 @@ impl FoldedQuery {
         {
             return false;
         }
-        match &self.needle {
-            Needle::Exact(bytes) => match_bytes::<PREFIX, false, _>(codes, bytes, dict),
-            Needle::Ascii(bytes) => match_bytes::<PREFIX, true, _>(codes, bytes, dict),
-            Needle::Classes(classes) => match_classes::<PREFIX, _>(codes, classes, dict),
-        }
+        match_classes::<PREFIX, _>(codes, &self.classes, dict)
     }
 }
 
@@ -127,40 +175,6 @@ pub fn starts_with_folded<V: DictionaryView>(
     query.matches::<true, _>(codes, dict)
 }
 
-fn match_bytes<const PREFIX: bool, const ASCII: bool, V: DictionaryView>(
-    codes: &[Token],
-    mut needle: &[u8],
-    dict: V,
-) -> bool {
-    for &code in codes {
-        if usize::from(code) >= dict.num_tokens() {
-            return false;
-        }
-        let token = dict.token(code);
-        let n = if PREFIX {
-            token.len().min(needle.len())
-        } else {
-            token.len()
-        };
-        let Some(expected) = needle.get(..n) else {
-            return false;
-        };
-        let same = if ASCII {
-            token[..n].eq_ignore_ascii_case(expected)
-        } else {
-            &token[..n] == expected
-        };
-        if !same {
-            return false;
-        }
-        needle = &needle[n..];
-        if PREFIX && needle.is_empty() {
-            return true;
-        }
-    }
-    needle.is_empty()
-}
-
 /// A UTF-8 alias may span several tokens. Its remaining bytes must match
 /// literally, even if a byte is itself a member of some other class.
 fn match_classes<const PREFIX: bool, V: DictionaryView>(
@@ -180,7 +194,7 @@ fn match_classes<const PREFIX: bool, V: DictionaryView>(
                 };
                 classes = rest;
                 if byte != class.key && byte != class.other {
-                    pending = class.alias();
+                    pending = class.alias;
                     if pending.is_empty() {
                         return false;
                     }
