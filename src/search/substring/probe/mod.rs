@@ -13,7 +13,7 @@
 //!
 //! Every encoding of an occurrence is therefore a path from `0` to `sink` in a small
 //! DAG over the pattern's byte positions (including intermediate UTF-8 bytes when
-//! [`CaseFolding::UnicodeSimple`] is active), the *alignment graph*:
+//! case folding is active), the *alignment graph*:
 //!
 //! * *alignment edges* `0 -> k`: the tokens an occurrence begins inside, which end
 //!   with a pattern prefix, and `0 -> sink`: the tokens that contain it whole;
@@ -192,8 +192,8 @@ impl<'d> ContainsScan<'d> {
     ///
     /// # Errors
     /// As [`new`](Self::new), plus [`ContainsError::NonAsciiPattern`] for
-    /// non-ASCII patterns under [`CaseFolding::UnicodeSimple`]. The length
-    /// limit counts the longest spelling of each byte.
+    /// non-ASCII patterns when `case_folding` is not [`CaseFolding::Exact`].
+    /// The length limit counts the longest spelling of each byte.
     ///
     /// # Precondition
     /// As [`new`](Self::new).

@@ -5,18 +5,23 @@
 
 use super::substring::ContainsError;
 
-/// How to match literal bytes during substring search.
+/// How to match literal bytes during compressed search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CaseFolding {
     /// Exact byte-for-byte matching.
     #[default]
     Exact,
-    /// Match ASCII letters in either case. Other bytes match literally.
-    Ascii,
-    /// Unicode simple folding for ASCII patterns against UTF-8 rows. In
-    /// addition to ASCII case pairs, `ſ` matches `s` and `K` matches `k`.
-    /// Non-ASCII patterns return [`ContainsError::NonAsciiPattern`].
+    /// Unicode simple case folding (`CaseFolding.txt` statuses `C + S`) for
+    /// ASCII patterns against UTF-8 rows. In addition to ASCII case pairs, `ſ`
+    /// (U+017F) matches `s` and `K` (U+212A) matches `k`. Non-ASCII patterns
+    /// return [`ContainsError::NonAsciiPattern`].
     UnicodeSimple,
+    /// Unicode 1-to-1 simple lowercasing (`UnicodeData.txt`
+    /// `Simple_Lowercase_Mapping`) for ASCII patterns against UTF-8 rows. In
+    /// addition to ASCII case pairs, `İ` (U+0130) matches `i` and `K` (U+212A)
+    /// matches `k`, while `ſ` does not match `s`. Non-ASCII patterns return
+    /// [`ContainsError::NonAsciiPattern`].
+    UnicodeSimpleLower,
 }
 
 /// All row spellings of one pattern byte.
@@ -26,7 +31,7 @@ pub(super) struct ByteClass {
     pub(super) key: u8,
     /// Paired case variant, or equal to `key` if none.
     pub(super) other: u8,
-    /// Optional non-ASCII UTF-8 alias (`ſ` for `'s'`, `K` for `'k'`).
+    /// Optional non-ASCII UTF-8 alias (`ſ`, `İ`, or `K`).
     pub(super) alias: &'static [u8],
 }
 
@@ -41,10 +46,10 @@ impl CaseFolding {
     /// Checks whether `pattern` is supported under this folding mode.
     ///
     /// # Errors
-    /// Returns [`ContainsError::NonAsciiPattern`] for non-ASCII patterns under
-    /// [`CaseFolding::UnicodeSimple`].
+    /// Returns [`ContainsError::NonAsciiPattern`] for non-ASCII patterns when
+    /// case folding is enabled.
     pub(super) fn validate_pattern(self, pattern: &[u8]) -> Result<(), ContainsError> {
-        if self == Self::UnicodeSimple && !pattern.is_ascii() {
+        if self != Self::Exact && !pattern.is_ascii() {
             return Err(ContainsError::NonAsciiPattern);
         }
         Ok(())
@@ -61,14 +66,11 @@ impl CaseFolding {
         }
         let key = byte.to_ascii_lowercase();
         let other = byte.to_ascii_uppercase();
-        let alias: &'static [u8] = if self == Self::UnicodeSimple {
-            match key {
-                b's' => "\u{017F}".as_bytes(),
-                b'k' => "\u{212A}".as_bytes(),
-                _ => &[],
-            }
-        } else {
-            &[]
+        let alias: &'static [u8] = match (self, key) {
+            (Self::UnicodeSimple, b's') => "\u{017F}".as_bytes(),
+            (Self::UnicodeSimple | Self::UnicodeSimpleLower, b'k') => "\u{212A}".as_bytes(),
+            (Self::UnicodeSimpleLower, b'i') => "\u{0130}".as_bytes(),
+            _ => &[],
         };
         ByteClass { key, other, alias }
     }

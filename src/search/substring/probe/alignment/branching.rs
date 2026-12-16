@@ -195,31 +195,31 @@ impl BranchingGraph {
         case_folding: CaseFolding,
     ) -> Result<Self, ContainsError> {
         let spelling = ByteWalk::new(pattern, case_folding)?;
-        let mut checked = [false; 256];
+        let mut initial = [None; 256];
         for &byte in pattern {
-            if !checked[usize::from(byte)] {
+            if initial[usize::from(byte)].is_none() {
                 let range = prefix_range(dict, &[byte]);
                 if range.is_empty() || dict.token_len(range.begin) != 1 {
                     return Err(ContainsError::MissingByteToken { byte });
                 }
-                checked[usize::from(byte)] = true;
+                initial[usize::from(byte)] = Some(range);
             }
         }
         let mut edges = Vec::new();
         let mut reachable = vec![false; spelling.nodes.len()];
         Self::collect_starts(&mut edges, dict, &spelling, &mut reachable);
-        let full = TokenRange::new(0, (dict.num_tokens() - 1) as Token);
         reachable[0] = true;
         for from in 0..spelling.sink {
             if reachable[usize::from(from)] {
                 DfsCtx {
                     dict,
+                    initial: &mut initial,
                     spelling: &spelling,
                     from,
                     edges: &mut edges,
                     reachable: &mut reachable,
                 }
-                .run(full, 0, from);
+                .run_from(from);
             }
         }
         Ok(Self {
@@ -308,6 +308,7 @@ impl BranchingGraph {
 
 struct DfsCtx<'a, 'd> {
     dict: CompactDictionaryView<'d>,
+    initial: &'a mut [Option<TokenRange>; 256],
     spelling: &'a ByteWalk,
     from: u16,
     edges: &'a mut Vec<OwnedEdge>,
@@ -315,6 +316,17 @@ struct DfsCtx<'a, 'd> {
 }
 
 impl DfsCtx<'_, '_> {
+    fn run_from(&mut self, node: u16) {
+        let step = self.spelling.nodes[usize::from(node)].forward;
+        for (byte, next) in step.spellings() {
+            let sub = *self.initial[usize::from(byte)]
+                .get_or_insert_with(|| prefix_range(self.dict, &[byte]));
+            if !sub.is_empty() {
+                self.run(sub, 1, next);
+            }
+        }
+    }
+
     /// Returns whether every spelling has a token of at least this depth.
     /// Recursion is bounded by MAX_TOKEN_SIZE, independent of pattern length.
     fn run(&mut self, range: TokenRange, depth: usize, node: u16) -> bool {
