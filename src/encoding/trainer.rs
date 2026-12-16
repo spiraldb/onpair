@@ -106,8 +106,7 @@ struct DynamicThresholdController {
 }
 
 impl DynamicThresholdController {
-    fn new(capacity: usize, total_bytes: usize, scan_fraction: f64) -> Self {
-        let scan_budget = (total_bytes as f64 * scan_fraction) as usize;
+    fn new(capacity: usize, scan_budget: usize) -> Self {
         let check_interval = (capacity / 128).max(64);
         Self {
             capacity,
@@ -188,28 +187,34 @@ impl DynamicThresholdController {
 // train()
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn scan_budget(threshold: ThresholdSpec, total_bytes: usize) -> Option<usize> {
+/// The byte budget for a dynamic-threshold scan: `fraction * total_bytes`,
+/// capped at `sample_cap * dict_capacity` when a per-token cap is set. Fixed
+/// thresholds scan every row and return `None`.
+fn scan_budget(
+    threshold: ThresholdSpec,
+    total_bytes: usize,
+    dict_capacity: usize,
+) -> Option<usize> {
     match threshold {
-        ThresholdSpec::Dynamic(dt) => Some((total_bytes as f64 * dt.sample_fraction) as usize),
+        ThresholdSpec::Dynamic(dt) => {
+            let raw = (total_bytes as f64 * dt.sample_fraction) as usize;
+            let budget = match dt.sample_cap {
+                Some(cap) => raw.min(cap.saturating_mul(dict_capacity)),
+                None => raw,
+            };
+            Some(budget)
+        }
         ThresholdSpec::Fixed(_) => None,
     }
 }
 
-/// Cap the dynamic sample at `sample_cap` bytes per dictionary token. The
-/// sample a dictionary needs grows with the number of tokens it holds, not with
-/// the input, so on large inputs the cap lowers the sample fraction to
-/// `sample_cap * 2^max_dict_bits / total_bytes`. Below the cap, training is
-/// unchanged.
-fn cap_sample(cfg: &TrainingConfig, total_bytes: usize) -> TrainingConfig {
-    let mut cfg = cfg.clone();
-    let tokens = max_dict_size(cfg.max_dict_bits);
-    if let ThresholdSpec::Dynamic(dt) = &mut cfg.threshold {
-        let cap = dt.sample_cap as f64 * tokens as f64;
-        if total_bytes as f64 * dt.sample_fraction > cap {
-            dt.sample_fraction = cap / total_bytes as f64;
-        }
-    }
-    cfg
+/// Build the 256 single-byte base dictionary (`0x00..=0xFF`), already sorted
+/// and read-padded.
+fn base_dictionary() -> CompactDictionary {
+    let mut bytes: Vec<u8> = (0u8..=255).collect();
+    let offsets: Vec<u32> = (0u32..=256).collect();
+    pad_raw(&mut bytes, &offsets);
+    CompactDictionary::from_raw(bytes, offsets)
 }
 
 /// Build the randomized row order consumed by training and return the first
@@ -220,17 +225,17 @@ fn cap_sample(cfg: &TrainingConfig, total_bytes: usize) -> TrainingConfig {
 /// sample instead of falling through into the unshuffled remainder.
 fn make_training_order<R: Rows + ?Sized>(
     rows: &R,
-    threshold: ThresholdSpec,
+    scan_budget: Option<usize>,
     total_bytes: usize,
     seed: u64,
 ) -> (Vec<u32>, usize) {
     let n = rows.num_rows();
-    let scan_budget = scan_budget(threshold, total_bytes);
-    let mut shuffle_k = match threshold {
-        ThresholdSpec::Dynamic(dt) => {
-            (((dt.sample_fraction * 2.0).min(1.0) * n as f64) as usize + 1024).min(n)
+    let mut shuffle_k = match scan_budget {
+        Some(budget) => {
+            let frac = (budget as f64 / total_bytes.max(1) as f64).min(1.0);
+            (((frac * 2.0).min(1.0) * n as f64) as usize + 1024).min(n)
         }
-        ThresholdSpec::Fixed(_) => n,
+        None => n,
     };
 
     loop {
@@ -309,17 +314,21 @@ fn gather_sample<'a>(
 /// `9..=16`.
 pub(crate) fn train<R: Rows + ?Sized>(rows: &R, cfg: &TrainingConfig) -> TrainResult {
     let total_bytes = rows.total_bytes();
-    let cfg = &cap_sample(cfg, total_bytes);
+    let dict_capacity = max_dict_size(cfg.max_dict_bits);
+    let budget = scan_budget(cfg.threshold, total_bytes, dict_capacity);
+    if total_bytes == 0 || budget == Some(0) {
+        let dict = base_dictionary();
+        let lpm = DictionaryMatcher::from_dictionary(dict.as_view());
+        return TrainResult { dict, lpm };
+    }
     let seed = cfg.seed.unwrap_or_else(|| {
         use rand::RngExt;
         rand::rng().random()
     });
-    let (order, selected_start) = make_training_order(rows, cfg.threshold, total_bytes, seed);
+    let (order, selected_start) = make_training_order(rows, budget, total_bytes, seed);
     let selected_order = &order[selected_start..];
 
-    if let Some(budget) =
-        scan_budget(cfg.threshold, total_bytes).filter(|&budget| budget <= total_bytes / 2)
-    {
+    if let Some(budget) = budget.filter(|&budget| budget <= total_bytes / 2) {
         let sample = gather_sample(selected_rows(rows, selected_order), budget);
         discover_tokens(sample.rows(), cfg, total_bytes)
     } else {
@@ -347,15 +356,16 @@ fn discover_tokens<'a>(
     let mut lpm = LongestPrefixMatcher::new();
     lpm.reserve(dict_capacity);
 
+    let budget = scan_budget(cfg.threshold, total_bytes, dict_capacity);
     let mut threshold: u8;
     let mut dyn_ctrl: Option<DynamicThresholdController> = None;
     match cfg.threshold {
         ThresholdSpec::Fixed(ft) => {
             threshold = ft.value;
         }
-        ThresholdSpec::Dynamic(dt) => {
+        ThresholdSpec::Dynamic(_) => {
             let capacity = dict_capacity - 256;
-            let ctrl = DynamicThresholdController::new(capacity, total_bytes, dt.sample_fraction);
+            let ctrl = DynamicThresholdController::new(capacity, budget.unwrap_or(total_bytes));
             threshold = ctrl.get();
             dyn_ctrl = Some(ctrl);
         }
@@ -365,7 +375,7 @@ fn discover_tokens<'a>(
     // about one live pair per 20 scanned bytes, bounded by `dict_capacity * 6`
     // so small dictionary budgets stay inside L2 instead of allocating a
     // megabyte-scale table.
-    let scanned = scan_budget(cfg.threshold, total_bytes).unwrap_or(total_bytes);
+    let scanned = budget.unwrap_or(total_bytes);
     let pair_capacity = (scanned / 20).min(dict_capacity * 6).clamp(1024, 1 << 20);
     let mut freq = PairFrequencies::with_capacity(pair_capacity);
 
@@ -876,10 +886,12 @@ pub(crate) mod tests {
                         }),
                         seed: Some(42),
                     };
-                    let (order, start) = make_training_order(&rows, cfg.threshold, total_bytes, 42);
+                    let dict_capacity = max_dict_size(bits);
+                    let budget = scan_budget(cfg.threshold, total_bytes, dict_capacity);
+                    let (order, start) = make_training_order(&rows, budget, total_bytes, 42);
                     let selected_order = &order[start..];
-                    let budget = scan_budget(cfg.threshold, total_bytes).unwrap();
-                    let gathered = gather_sample(selected_rows(&rows, selected_order), budget);
+                    let gathered =
+                        gather_sample(selected_rows(&rows, selected_order), budget.unwrap());
 
                     let in_place =
                         discover_tokens(selected_rows(&rows, selected_order), &cfg, total_bytes);
@@ -925,7 +937,11 @@ pub(crate) mod tests {
         ));
     }
 
-    fn capped_config(max_dict_bits: u8, sample_fraction: f64, sample_cap: usize) -> TrainingConfig {
+    fn capped_config(
+        max_dict_bits: u8,
+        sample_fraction: f64,
+        sample_cap: Option<usize>,
+    ) -> TrainingConfig {
         TrainingConfig {
             max_dict_bits,
             threshold: ThresholdSpec::Dynamic(DynamicThreshold {
@@ -948,45 +964,66 @@ pub(crate) mod tests {
             (16, 2048, 256.0),
         ] {
             let total = total_mib * MIB;
-            let cfg = cap_sample(&capped_config(bits, 0.15, 4096), total);
-            let scanned = scan_budget(cfg.threshold, total).unwrap() as f64 / MIB as f64;
+            let cfg = capped_config(bits, 0.15, Some(4096));
+            let scanned =
+                scan_budget(cfg.threshold, total, max_dict_size(bits)).unwrap() as f64 / MIB as f64;
             assert!(
                 (scanned - sample_mib).abs() < 1e-5,
                 "bits={bits} total={total_mib} MiB scanned={scanned} MiB"
             );
         }
-        // Below the cap the configuration is left exactly as it was.
-        let config = capped_config(16, 0.15, 4096);
-        let (ThresholdSpec::Dynamic(before), ThresholdSpec::Dynamic(after)) =
-            (config.threshold, cap_sample(&config, 1024 * MIB).threshold)
-        else {
-            panic!("dynamic thresholds stay dynamic");
-        };
-        assert_eq!(before, after);
+        // A binding cap hits the exact byte limit without float round-trip error.
+        let cfg = capped_config(12, 0.15, Some(4096));
+        assert_eq!(
+            scan_budget(cfg.threshold, 111_848_110, max_dict_size(12)),
+            Some(16 * MIB)
+        );
+        // `None` disables the cap.
+        let uncapped = capped_config(12, 0.15, None);
+        assert_eq!(
+            scan_budget(uncapped.threshold, 1024 * MIB, max_dict_size(12)),
+            Some((1024.0 * MIB as f64 * 0.15) as usize)
+        );
         // Fixed thresholds have no sample to cap.
         let fixed = TrainingConfig {
             threshold: ThresholdSpec::Fixed(FixedThreshold { value: 2 }),
             ..Default::default()
         };
-        assert!(matches!(
-            cap_sample(&fixed, usize::MAX).threshold,
-            ThresholdSpec::Fixed(FixedThreshold { value: 2 })
-        ));
+        assert_eq!(
+            scan_budget(fixed.threshold, usize::MAX, max_dict_size(16)),
+            None
+        );
     }
 
     #[test]
     fn binding_sample_cap_equals_the_equivalent_fraction() {
-        // A binding cap trains exactly like an uncapped run whose fraction is
-        // cap * 2^bits / total: the cap only lowers the sample fraction.
+        // A binding cap trains identically to an uncapped run with the same
+        // byte budget.
         let strings = make_user_strings(2000);
         let total: usize = strings.iter().map(|s| s.len()).sum();
         let (bits, cap) = (9, 32);
-        let fraction = (cap * max_dict_size(bits)) as f64 / total as f64;
+        let cap_bytes = cap * max_dict_size(bits);
+        let fraction = cap_bytes as f64 / total as f64;
         assert!(fraction < 1.0, "the cap must bind: fraction={fraction}");
-        let capped = train_strings(&strings, &capped_config(bits, 1.0, cap));
-        let equivalent = train_strings(&strings, &capped_config(bits, fraction, usize::MAX));
+        let capped_cfg = capped_config(bits, 1.0, Some(cap));
+        let equiv_cfg = capped_config(bits, fraction, None);
+        // Ensure the float fraction reproduces the exact integer cap budget.
+        assert_eq!(
+            scan_budget(capped_cfg.threshold, total, max_dict_size(bits)),
+            scan_budget(equiv_cfg.threshold, total, max_dict_size(bits)),
+        );
+        let capped = train_strings(&strings, &capped_cfg);
+        let equivalent = train_strings(&strings, &equiv_cfg);
         assert_eq!(capped.dict.bytes(), equivalent.dict.bytes());
         assert_eq!(capped.dict.offsets(), equivalent.dict.offsets());
+    }
+
+    #[test]
+    fn zero_sample_cap_returns_base_dictionary() {
+        let strings = make_user_strings(200);
+        let result = train_strings(&strings, &capped_config(12, 0.15, Some(0)));
+        check_base_tokens(result.dict.as_view());
+        assert_eq!(result.dict.num_tokens(), 256);
     }
 
     #[test]

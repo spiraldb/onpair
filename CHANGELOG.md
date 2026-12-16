@@ -9,9 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Add `Threshold::with_sample_cap` and `Threshold::sample_cap`, which cap the
+- Add `Threshold::with_sample_cap`, `Threshold::without_sample_cap`,
+  `Threshold::sample_cap`, and `Threshold::DEFAULT_SAMPLE_CAP`, which cap the
   training sample at a number of bytes per dictionary token. Lower values train
-  faster on large inputs and give up some ratio; `u32::MAX` disables the cap.
+  faster on large inputs and give up some ratio; `None` disables the cap.
 
 ### Changed
 
