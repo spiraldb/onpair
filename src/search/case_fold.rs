@@ -7,6 +7,7 @@
 //! through the prepared byte classes.
 
 use std::panic::{RefUnwindSafe, UnwindSafe};
+use std::sync::Arc;
 
 use super::lookup::prefix_range;
 use super::substring::ContainsError;
@@ -94,9 +95,11 @@ impl CaseFolding {
 
 /// A needle prepared for [`equals_folded`] or [`starts_with_folded`].
 /// Built once per needle and dictionary, then shared across rows and threads.
+/// Clones share the prepared needle bytes, so cloning is cheap.
 #[derive(Debug, Clone)]
 pub struct FoldedQuery {
-    classes: Vec<ByteClass>,
+    needle: Arc<[u8]>,
+    case_folding: CaseFolding,
     first_ranges: [TokenRange; 3],
     num_first_ranges: usize,
 }
@@ -107,7 +110,11 @@ const _: () = {
 };
 
 impl FoldedQuery {
-    /// Prepares `needle` under `case_folding`.
+    /// Prepares `needle` under `case_folding` against `dict`.
+    ///
+    /// Pass the same dictionary (or an identical dictionary view, such as its
+    /// wide counterpart) to [`equals_folded`] and [`starts_with_folded`]:
+    /// `FoldedQuery` caches first-token ID ranges from `dict`.
     ///
     /// # Errors
     /// Returns [`ContainsError::NonAsciiPattern`] for non-ASCII needles when
@@ -142,16 +149,21 @@ impl FoldedQuery {
                 push(lead);
             }
         }
-        let classes = needle.iter().map(|&b| case_folding.class(b)).collect();
+        let needle: Arc<[u8]> = if case_folding == CaseFolding::Exact {
+            Arc::from(needle)
+        } else {
+            needle.iter().map(|&b| b.to_ascii_lowercase()).collect()
+        };
         Ok(Self {
-            classes,
+            needle,
+            case_folding,
             first_ranges,
             num_first_ranges,
         })
     }
 
     fn matches<const PREFIX: bool, V: DictionaryView>(&self, codes: &[Token], dict: V) -> bool {
-        if self.classes.is_empty() {
+        if self.needle.is_empty() {
             return PREFIX || codes.is_empty();
         }
         let Some(&first) = codes.first() else {
@@ -163,19 +175,30 @@ impl FoldedQuery {
         {
             return false;
         }
-        match_classes::<PREFIX, _>(codes, &self.classes, dict)
+        match_bytes::<PREFIX, _>(codes, &self.needle, self.case_folding, dict)
     }
 }
 
 /// Whether the row encoded by `codes` equals the prepared needle.
+///
 /// A code outside `dict` never matches.
+///
+/// # Precondition
+/// `dict` has the same token mapping as the dictionary used to construct
+/// `query`.
 #[inline]
 pub fn equals_folded<V: DictionaryView>(codes: &[Token], query: &FoldedQuery, dict: V) -> bool {
     query.matches::<false, _>(codes, dict)
 }
 
 /// Whether the row encoded by `codes` starts with the prepared needle.
-/// A code outside `dict` never matches.
+///
+/// A code outside `dict` encountered while matching the prefix returns `false`;
+/// once the prefix is satisfied, trailing codes are not inspected.
+///
+/// # Precondition
+/// `dict` has the same token mapping as the dictionary used to construct
+/// `query`.
 #[inline]
 pub fn starts_with_folded<V: DictionaryView>(
     codes: &[Token],
@@ -187,9 +210,10 @@ pub fn starts_with_folded<V: DictionaryView>(
 
 /// A UTF-8 alias may span several tokens. Its remaining bytes must match
 /// literally, even if a byte is itself a member of some other class.
-fn match_classes<const PREFIX: bool, V: DictionaryView>(
+fn match_bytes<const PREFIX: bool, V: DictionaryView>(
     codes: &[Token],
-    mut classes: &[ByteClass],
+    mut needle: &[u8],
+    case_folding: CaseFolding,
     dict: V,
 ) -> bool {
     let mut pending: &[u8] = &[];
@@ -199,10 +223,11 @@ fn match_classes<const PREFIX: bool, V: DictionaryView>(
         }
         for &byte in dict.token(code) {
             if pending.is_empty() {
-                let Some((class, rest)) = classes.split_first() else {
+                let Some((&expected, rest)) = needle.split_first() else {
                     return false;
                 };
-                classes = rest;
+                needle = rest;
+                let class = case_folding.class(expected);
                 if byte != class.key && byte != class.other {
                     pending = class.alias;
                     if pending.is_empty() {
@@ -216,12 +241,12 @@ fn match_classes<const PREFIX: bool, V: DictionaryView>(
                 }
                 pending = rest;
             }
-            if PREFIX && classes.is_empty() && pending.is_empty() {
+            if PREFIX && needle.is_empty() && pending.is_empty() {
                 return true;
             }
         }
     }
-    classes.is_empty() && pending.is_empty()
+    needle.is_empty() && pending.is_empty()
 }
 
 #[cfg(test)]
@@ -352,8 +377,20 @@ mod tests {
 
     #[test]
     fn unicode_modes_handle_aliases_across_token_boundaries() {
-        let dict = complete_dictionary(&[b"rollbac", b"statu", b"extra"]);
+        let dict = complete_dictionary(&[
+            b"rollbac\xE2",
+            b"\x84\xAAed",
+            b"statu\xC5",
+            b"\xBF!",
+            b"\xC4",
+            b"\xB0nd",
+            b"sk\xC4",
+            b"rollbac",
+            b"statu",
+            b"extra",
+        ]);
         let view = dict.as_view();
+        let wide = view.to_wide();
 
         let rows: Vec<&[u8]> = vec![
             "rollbac\u{212A}".as_bytes(),
@@ -370,9 +407,15 @@ mod tests {
             "statu\u{0161}".as_bytes(),
             "rollbac\u{2122}".as_bytes(),
             "\u{0131}ndex".as_bytes(),
+            // Truncated UTF-8 alias prefixes.
+            b"statu\xC5",
+            b"rollbac\xE2",
+            b"rollbac\xE2\x84",
+            b"\xC4",
+            b"sk\xC4",
         ];
 
-        // Force single-byte splits so UTF-8 codepoints straddle token boundaries.
+        // Test both single-byte splits and greedy multi-byte splits that cut inside aliases.
         let byte_codes: Vec<Vec<Token>> = rows
             .iter()
             .map(|row| {
@@ -380,6 +423,10 @@ mod tests {
                     .map(|&b| prefix_range(view, &[b]).begin)
                     .collect()
             })
+            .collect();
+        let greedy_codes: Vec<Vec<Token>> = rows
+            .iter()
+            .map(|row| crate::search::tokenize(row, view))
             .collect();
 
         for mode in [CaseFolding::UnicodeSimple, CaseFolding::UnicodeSimpleLower] {
@@ -394,20 +441,35 @@ mod tests {
                 b"i",
             ] {
                 let folded_needle = needle.to_ascii_lowercase();
-                let q = FoldedQuery::new(needle, mode, view).unwrap();
+                let q_compact = FoldedQuery::new(needle, mode, view).unwrap();
+                let q_wide = FoldedQuery::new(needle, mode, wide.as_view()).unwrap();
 
-                for (i, (row, codes)) in rows.iter().zip(&byte_codes).enumerate() {
-                    let folded_row = fold_unicode(row, mode);
-                    assert_eq!(
-                        equals_folded(codes, &q, view),
-                        folded_row == folded_needle,
-                        "equals {mode:?} row {i} needle {needle:?}"
-                    );
-                    assert_eq!(
-                        starts_with_folded(codes, &q, view),
-                        folded_row.starts_with(&folded_needle),
-                        "starts_with {mode:?} row {i} needle {needle:?}"
-                    );
+                for (encoding, encoded_rows) in [("byte", &byte_codes), ("greedy", &greedy_codes)] {
+                    for (i, (row, codes)) in rows.iter().zip(encoded_rows).enumerate() {
+                        let folded_row = fold_unicode(row, mode);
+                        let want_eq = folded_row == folded_needle;
+                        let want_pre = folded_row.starts_with(&folded_needle);
+                        assert_eq!(
+                            equals_folded(codes, &q_compact, view),
+                            want_eq,
+                            "equals compact {encoding} {mode:?} row {i} needle {needle:?}"
+                        );
+                        assert_eq!(
+                            equals_folded(codes, &q_wide, wide.as_view()),
+                            want_eq,
+                            "equals wide {encoding} {mode:?} row {i} needle {needle:?}"
+                        );
+                        assert_eq!(
+                            starts_with_folded(codes, &q_compact, view),
+                            want_pre,
+                            "starts_with compact {encoding} {mode:?} row {i} needle {needle:?}"
+                        );
+                        assert_eq!(
+                            starts_with_folded(codes, &q_wide, wide.as_view()),
+                            want_pre,
+                            "starts_with wide {encoding} {mode:?} row {i} needle {needle:?}"
+                        );
+                    }
                 }
             }
         }
@@ -435,5 +497,10 @@ mod tests {
         let bad_second = [a_tok, Token::MAX];
         assert!(!equals_folded(&bad_second, &q, view.dict));
         assert!(!starts_with_folded(&bad_second, &q, view.dict));
+
+        // A completed prefix returns immediately without inspecting trailing codes.
+        let short_q = FoldedQuery::new(b"a", CaseFolding::UnicodeSimple, view.dict).unwrap();
+        assert!(!equals_folded(&bad_second, &short_q, view.dict));
+        assert!(starts_with_folded(&bad_second, &short_q, view.dict));
     }
 }
