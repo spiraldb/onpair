@@ -16,10 +16,10 @@ use super::graph::Edge;
 
 /// Capacity assigned to uncuttable (`UnenumeratedSet`) edges in the flow solver.
 /// Strictly larger than any valid finite cut weight.
-const INF_CAP: i64 = i64::MAX / 4;
+pub(crate) const INF_CAP: i64 = i64::MAX / 4;
 
 /// One directed residual arc in [`MinCut`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Arc {
     to: u32,
     rev: u32,
@@ -30,12 +30,19 @@ struct Arc {
 pub(crate) struct MinCut<'a> {
     edges: &'a [Edge<'a>],
     sink: usize,
-    adj: Vec<Vec<Arc>>,
-    /// Index of each input edge's forward arc `(u, arc_idx)` in `adj`.
-    edge_arcs: Vec<(usize, usize)>,
+    /// Flat CSR adjacency: arcs leaving node `u` live in
+    /// `arcs[adj_offsets[u]..adj_offsets[u + 1]]`.
+    adj_offsets: Vec<u32>,
+    arcs: Vec<Arc>,
+    /// Flat index into `arcs` of each input edge's forward arc.
+    edge_arcs: Vec<u32>,
     level: Vec<i32>,
-    iter: Vec<usize>,
+    iter: Vec<u32>,
     queue: VecDeque<usize>,
+    /// Reusable DFS path stack across augmentations and solves.
+    path: Vec<(usize, i64)>,
+    /// Reusable edge-weight scratch buffer for overflow checks.
+    weights: Vec<u64>,
     /// Cut edge indices from the latest solve, in edge order.
     cut: Vec<u32>,
 }
@@ -45,34 +52,59 @@ impl<'a> MinCut<'a> {
     /// and allocates the solve buffers.
     pub(crate) fn new(edges: &'a [Edge<'a>], sink: u16) -> Self {
         let node_count = usize::from(sink) + 1;
-        let mut adj: Vec<Vec<Arc>> = vec![Vec::new(); node_count];
+        let total_arcs = edges
+            .len()
+            .checked_mul(2)
+            .and_then(|n| u32::try_from(n).ok())
+            .expect("alignment graph arc count exceeds u32::MAX");
+        let mut deg = vec![0u32; node_count];
+        for edge in edges {
+            deg[usize::from(edge.from)] += 1;
+            deg[usize::from(edge.to)] += 1;
+        }
+        let mut adj_offsets = Vec::with_capacity(node_count + 1);
+        let mut offset = 0u32;
+        for d in deg {
+            adj_offsets.push(offset);
+            offset += d;
+        }
+        adj_offsets.push(offset);
+        debug_assert_eq!(offset, total_arcs);
+
+        let mut cursor = adj_offsets[..node_count].to_vec();
+        let mut arcs = vec![Arc::default(); total_arcs as usize];
         let mut edge_arcs = Vec::with_capacity(edges.len());
         for edge in edges {
             let u = usize::from(edge.from);
             let v = usize::from(edge.to);
-            let fwd = adj[u].len();
-            let rev = adj[v].len();
-            adj[u].push(Arc {
+            let fwd = cursor[u];
+            cursor[u] += 1;
+            let rev = cursor[v];
+            cursor[v] += 1;
+            arcs[fwd as usize] = Arc {
                 to: v as u32,
-                rev: rev as u32,
+                rev,
                 cap: 0,
-            });
-            adj[v].push(Arc {
+            };
+            arcs[rev as usize] = Arc {
                 to: u as u32,
-                rev: fwd as u32,
+                rev: fwd,
                 cap: 0,
-            });
-            edge_arcs.push((u, fwd));
+            };
+            edge_arcs.push(fwd);
         }
 
         Self {
             edges,
             sink: usize::from(sink),
-            adj,
+            adj_offsets,
+            arcs,
             edge_arcs,
             level: vec![-1; node_count],
             iter: vec![0; node_count],
             queue: VecDeque::with_capacity(node_count),
+            path: Vec::new(),
+            weights: vec![0; edges.len()],
             cut: Vec::new(),
         }
     }
@@ -80,25 +112,44 @@ impl<'a> MinCut<'a> {
     /// Returns the cheapest cut as ascending indices into the edges.
     ///
     /// `weight(i)` weighs the edge at index `i`, and is only called for cuttable
-    /// edges. Weights must be nonnegative and their sum must fit in `i64`, which the
-    /// planner's weights do.
+    /// edges. If the sum of finite weights would reach [`INF_CAP`], all finite
+    /// weights are scaled down uniformly so forbidden edges remain strictly
+    /// heavier than any finite cut.
     pub(crate) fn solve(&mut self, weight: impl Fn(usize) -> u64) -> &[u32] {
+        let mut total_finite = 0u128;
+        let mut cuttable_count = 0u128;
+        for (at, edge) in self.edges.iter().enumerate() {
+            if edge.cuttable() {
+                let w = weight(at);
+                self.weights[at] = w;
+                total_finite += u128::from(w);
+                cuttable_count += 1;
+            }
+        }
+        let mut shift = 0u32;
+        while shift < 64 && (total_finite >> shift) + cuttable_count >= INF_CAP as u128 {
+            shift += 1;
+        }
+
         // Reset residual capacities for the new weights.
         for (at, edge) in self.edges.iter().enumerate() {
-            let (u, fwd) = self.edge_arcs[at];
+            let fwd = self.edge_arcs[at] as usize;
             let cap = if edge.cuttable() {
-                weight(at) as i64
+                let w = self.weights[at];
+                if shift == 0 || w == 0 {
+                    w as i64
+                } else {
+                    ((w >> shift).max(1)) as i64
+                }
             } else {
                 INF_CAP
             };
-            let v = self.adj[u][fwd].to as usize;
-            let rev = self.adj[u][fwd].rev as usize;
-            self.adj[u][fwd].cap = cap;
-            self.adj[v][rev].cap = 0;
+            let rev = self.arcs[fwd].rev as usize;
+            self.arcs[fwd].cap = cap;
+            self.arcs[rev].cap = 0;
         }
 
-        // Reuse the path across augmentations and level graphs.
-        let mut path = Vec::new();
+        let node_count = self.sink + 1;
         loop {
             self.level.fill(-1);
             self.level[0] = 0;
@@ -106,7 +157,9 @@ impl<'a> MinCut<'a> {
             self.queue.push_back(0);
             while let Some(u) = self.queue.pop_front() {
                 let next_level = self.level[u] + 1;
-                for arc in &self.adj[u] {
+                let start = self.adj_offsets[u] as usize;
+                let end = self.adj_offsets[u + 1] as usize;
+                for arc in &self.arcs[start..end] {
                     let v = arc.to as usize;
                     if arc.cap > 0 && self.level[v] < 0 {
                         self.level[v] = next_level;
@@ -117,8 +170,8 @@ impl<'a> MinCut<'a> {
             if self.level[self.sink] < 0 {
                 break;
             }
-            self.iter.fill(0);
-            while self.dfs(0, INF_CAP, &mut path) > 0 {}
+            self.iter.copy_from_slice(&self.adj_offsets[..node_count]);
+            while self.dfs(0, INF_CAP) > 0 {}
         }
 
         // Nodes reachable from source in the final residual graph (level >= 0)
@@ -136,20 +189,21 @@ impl<'a> MinCut<'a> {
 
     // A path can span the entire pattern. Store each parent and the flow
     // available at that parent on the heap. Its current arc stays in iter.
-    fn dfs(&mut self, mut u: usize, mut pushed: i64, path: &mut Vec<(usize, i64)>) -> i64 {
-        path.clear();
+    fn dfs(&mut self, mut u: usize, mut pushed: i64) -> i64 {
+        self.path.clear();
         loop {
             if u == self.sink {
-                for &(from, _) in path.iter() {
-                    let idx = self.iter[from];
-                    let arc = self.adj[from][idx];
-                    self.adj[from][idx].cap -= pushed;
-                    self.adj[arc.to as usize][arc.rev as usize].cap += pushed;
+                for &(from, _) in &self.path {
+                    let idx = self.iter[from] as usize;
+                    let rev = self.arcs[idx].rev as usize;
+                    self.arcs[idx].cap -= pushed;
+                    self.arcs[rev].cap += pushed;
                 }
                 return pushed;
             }
-            if self.iter[u] == self.adj[u].len() {
-                let Some((parent, prev)) = path.pop() else {
+            let idx = self.iter[u] as usize;
+            if idx == self.adj_offsets[u + 1] as usize {
+                let Some((parent, prev)) = self.path.pop() else {
                     return 0;
                 };
                 u = parent;
@@ -157,10 +211,10 @@ impl<'a> MinCut<'a> {
                 self.iter[u] += 1;
                 continue;
             }
-            let arc = self.adj[u][self.iter[u]];
+            let arc = self.arcs[idx];
             let v = arc.to as usize;
             if arc.cap > 0 && self.level[u] + 1 == self.level[v] {
-                path.push((u, pushed));
+                self.path.push((u, pushed));
                 pushed = pushed.min(arc.cap);
                 u = v;
             } else {
@@ -375,5 +429,18 @@ mod tests {
         let got = solver.solve(|at| alt(&edges[at])).to_vec();
         let want = exhaustive_cut(&edges, 4, alt);
         assert_eq!(got, want);
+    }
+
+    /// Huge finite weights that sum past `INF_CAP` are scaled down so
+    /// unenumerated edges never become cheaper to cut than a finite path.
+    #[test]
+    fn huge_finite_weights_never_cut_forbidden_edges() {
+        let mut edges = vec![edge(0, 1, None)];
+        for _ in 0..8 {
+            edges.push(edge(1, 2, Some(1)));
+        }
+        let mut solver = MinCut::new(&edges, 2);
+        let cut = solver.solve(|_| (INF_CAP as u64) / 2);
+        assert_eq!(cut, &[1, 2, 3, 4, 5, 6, 7, 8]);
     }
 }

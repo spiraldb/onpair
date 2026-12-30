@@ -15,8 +15,9 @@
 //!   the matching rows. It searches the whole code stream for a few rare tokens,
 //!   with SIMD where available, and is usually faster. It plans with a reusable
 //!   [`index::TokenFrequencyIndex`], or with the token counts of a sample of the
-//!   codes, requires greedily tokenized rows, and accepts patterns of up to 65535
-//!   bytes.
+//!   codes, requires greedily tokenized rows, and accepts patterns whose
+//!   alignment graph fits in 65535 positions (counting any case-folding
+//!   expansion).
 //!
 //! Select a [`CaseFolding`] mode at preparation. If the engine requires
 //! unsupported folding or the pattern fails validation, fall back to its

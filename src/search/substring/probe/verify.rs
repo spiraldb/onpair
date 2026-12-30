@@ -85,7 +85,7 @@ struct Edge {
 /// only on those, while backward walks need only the dense array. Real edges have
 /// `from < to`, so the sentinels cannot be mistaken for them.
 #[derive(Debug, Default)]
-struct TokenEdges {
+pub(super) struct TokenEdges {
     /// The token at index zero of the dense arrays.
     first_token: Token,
     /// One edge or sentinel per token from `first_token` to the last token on an edge.
@@ -212,6 +212,7 @@ fn token_bounds(edge: &GraphEdge<'_>) -> Option<(Token, Token)> {
     match edge.kind {
         EdgeKind::Single(token) => Some((token, token)),
         EdgeKind::Range(range) => Some((range.begin, range.last)),
+        EdgeKind::Ranges(ranges) => Some((ranges.first()?.begin, ranges.last()?.last)),
         EdgeKind::Set(tokens) => Some((*tokens.iter().min()?, *tokens.iter().max()?)),
         EdgeKind::UnenumeratedSet => None,
     }
@@ -224,6 +225,11 @@ fn for_each_token(edge: &GraphEdge<'_>, mut f: impl FnMut(Token)) {
     match edge.kind {
         EdgeKind::Single(token) => f(token),
         EdgeKind::Range(range) => (range.begin..=range.last).for_each(f),
+        EdgeKind::Ranges(ranges) => {
+            for range in ranges {
+                (range.begin..=range.last).for_each(&mut f);
+            }
+        }
         EdgeKind::Set(tokens) => tokens.iter().for_each(|&token| f(token)),
         EdgeKind::UnenumeratedSet => {}
     }
@@ -252,18 +258,49 @@ enum Walk {
 }
 
 impl HitVerifier {
-    pub(super) fn new(graph: &Graph<'_>, edges: &[GraphEdge<'_>], cut: &[u32]) -> Self {
-        match graph {
-            Graph::Exact(graph, pattern) => Self {
-                edges: TokenEdges::new(edges, cut, graph.sink()),
-                walk: Walk::Tokens(TokenWalk::new(graph, pattern)),
-            },
-            Graph::Branching(graph) => {
-                let indexed = cut.iter().map(|&at| &edges[at as usize]);
-                Self {
-                    edges: TokenEdges::index(indexed, edges, cut, graph.walk.sink),
-                    walk: Walk::Bytes(graph.walk.clone()),
+    #[cfg(test)]
+    pub(super) fn new(graph: Graph<'_>, cut: &[u32]) -> Self {
+        let token_edges = {
+            let edges = graph.edges();
+            match &graph {
+                Graph::Exact(g, _) => TokenEdges::new(&edges, cut, g.sink()),
+                Graph::Branching(g) => {
+                    let indexed = cut.iter().map(|&at| &edges[at as usize]);
+                    TokenEdges::index(indexed, &edges, cut, g.walk.sink)
                 }
+            }
+        };
+        let walk = match graph {
+            Graph::Exact(g, pattern) => Walk::Tokens(TokenWalk::new(g, pattern)),
+            Graph::Branching(g) => Walk::Bytes(g.walk),
+        };
+        Self {
+            edges: token_edges,
+            walk,
+        }
+    }
+
+    pub(super) fn from_edges(graph: Graph<'_>, token_edges: TokenEdges) -> Self {
+        let walk = match graph {
+            Graph::Exact(g, pattern) => Walk::Tokens(TokenWalk::new(g, pattern)),
+            Graph::Branching(g) => Walk::Bytes(g.walk),
+        };
+        Self {
+            edges: token_edges,
+            walk,
+        }
+    }
+
+    pub(super) fn index_edges(
+        graph: &Graph<'_>,
+        edges: &[GraphEdge<'_>],
+        cut: &[u32],
+    ) -> TokenEdges {
+        match graph {
+            Graph::Exact(g, _) => TokenEdges::new(edges, cut, g.sink()),
+            Graph::Branching(g) => {
+                let indexed = cut.iter().map(|&at| &edges[at as usize]);
+                TokenEdges::index(indexed, edges, cut, g.walk.sink)
             }
         }
     }
@@ -301,7 +338,7 @@ struct TokenWalk {
 }
 
 impl TokenWalk {
-    fn new(graph: &AlignmentGraph, pattern: &[u8]) -> Self {
+    fn new(graph: AlignmentGraph, pattern: &[u8]) -> Self {
         let overlaps = graph
             .overlaps
             .iter()
@@ -314,7 +351,7 @@ impl TokenWalk {
             })
             .collect();
         Self {
-            nodes: graph.nodes.clone(),
+            nodes: graph.nodes,
             overlaps,
         }
     }
@@ -522,12 +559,20 @@ pub(super) mod tests {
         let (dict, codes, row_offsets) = column(extra, rows);
         let dict = dict.as_view();
         let index = TokenFrequencyIndex::build(&codes, dict.num_tokens()).unwrap();
-        let graph = Graph::Exact(AlignmentGraph::new(dict, pattern).unwrap(), pattern);
-        let edges = graph.edges();
-        let planned = [Isa::Scalar, Isa::Neon, Isa::Avx2, Isa::Avx512Bw]
-            .map(|isa| plan::select(&edges, graph.sink(), index.as_view(), isa).cut);
-        for cut in [every_edge(&edges)].into_iter().chain(planned) {
-            let verifier = HitVerifier::new(&graph, &edges, &cut);
+        let planned = {
+            let graph = Graph::Exact(AlignmentGraph::new(dict, pattern).unwrap(), pattern);
+            let edges = graph.edges();
+            [Isa::Scalar, Isa::Neon, Isa::Avx2, Isa::Avx512Bw]
+                .map(|isa| plan::select(&edges, graph.sink(), index.as_view(), isa).cut)
+        };
+        let all_edges = {
+            let graph = Graph::Exact(AlignmentGraph::new(dict, pattern).unwrap(), pattern);
+            let edges = graph.edges();
+            every_edge(&edges)
+        };
+        for cut in [all_edges].into_iter().chain(planned) {
+            let graph = Graph::Exact(AlignmentGraph::new(dict, pattern).unwrap(), pattern);
+            let verifier = HitVerifier::new(graph, &cut);
             for (row, text) in rows.iter().enumerate() {
                 let (start, end) = (row_offsets[row] as usize, row_offsets[row + 1] as usize);
                 let verified =
@@ -549,13 +594,62 @@ pub(super) mod tests {
         let (dict, codes, row_offsets) = column(extra, rows);
         let dict = dict.as_view();
         let graph = Graph::Exact(AlignmentGraph::new(dict, pattern).unwrap(), pattern);
-        let edges = graph.edges();
-        let verifier = HitVerifier::new(&graph, &edges, &every_edge(&edges));
+        let cut = every_edge(&graph.edges());
+        let verifier = HitVerifier::new(graph, &cut);
         for (row, text) in rows.iter().enumerate() {
             let (start, end) = (row_offsets[row] as usize, row_offsets[row + 1] as usize);
             let verified = start < end && verifier.check(dict, &codes, start, end, end - 1);
             let contains = text.windows(pattern.len()).any(|window| window == pattern);
             assert_eq!(verified, contains, "row {row}: {text:?}");
+        }
+    }
+
+    /// Every-edge and planned-cut verifier oracle for branching folded graphs,
+    /// covering unenumerated overlaps and matches beginning/ending inside tokens.
+    #[test]
+    fn branching_verifier_agrees_with_oracle_on_every_edge() {
+        use crate::search::CaseFolding;
+
+        let tails: Vec<Vec<u8>> = (b'a'..=b'z').map(|b| vec![b, b'g']).collect();
+        let mut extra: Vec<&[u8]> = tails.iter().map(Vec::as_slice).collect();
+        extra.extend_from_slice(&[b"GOO", b"gl", b"es", b"agoo", b"xGOOglex"]);
+        let rows: &[&[u8]] = &[
+            b"google",
+            b"GOOGLE",
+            b"zGOOgle",
+            b"zgoogle",
+            b"xagoogles",
+            b"xGOOglex",
+            b"gooxgle",
+            b"zg oogle",
+            b"",
+        ];
+        let (dict, codes, row_offsets) = column(&extra, rows);
+        let dict = dict.as_view();
+        let index = TokenFrequencyIndex::build(&codes, dict.num_tokens()).unwrap();
+        let pattern = b"google";
+
+        for folding in [CaseFolding::UnicodeSimple, CaseFolding::UnicodeSimpleLower] {
+            let (all_edges, planned) = {
+                let graph = Graph::new(dict, pattern, folding).unwrap();
+                let edges = graph.edges();
+                let planned = [Isa::Scalar, Isa::Neon, Isa::Avx2, Isa::Avx512Bw]
+                    .map(|isa| plan::select(&edges, graph.sink(), index.as_view(), isa).cut);
+                (every_edge(&edges), planned)
+            };
+            for cut in [all_edges].into_iter().chain(planned) {
+                let graph = Graph::new(dict, pattern, folding).unwrap();
+                let verifier = HitVerifier::new(graph, &cut);
+                for (row, text) in rows.iter().enumerate() {
+                    let (start, end) = (row_offsets[row] as usize, row_offsets[row + 1] as usize);
+                    let verified =
+                        (start..end).any(|hit| verifier.check(dict, &codes, start, end, hit));
+                    let contains = text
+                        .windows(pattern.len())
+                        .any(|w| w.eq_ignore_ascii_case(pattern));
+                    assert_eq!(verified, contains, "{folding:?} row {row}");
+                }
+            }
         }
     }
 

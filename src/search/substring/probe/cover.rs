@@ -99,6 +99,7 @@ impl ProbeCover {
             match edge.kind {
                 EdgeKind::Single(id) => runs.push(TokenRange::new(id, id)),
                 EdgeKind::Range(range) => runs.push(range),
+                EdgeKind::Ranges(ranges) => runs.extend_from_slice(ranges),
                 EdgeKind::Set(ids) => runs.extend(ids.iter().map(|&id| TokenRange::new(id, id))),
                 // Never cut: there are no listed tokens to probe.
                 EdgeKind::UnenumeratedSet => {}

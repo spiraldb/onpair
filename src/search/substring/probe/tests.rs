@@ -858,9 +858,16 @@ fn unicode_cut_inside_a_character_matches_in_both_directions() {
         offsets.push(codes.len() as u32);
     }
     for &rare in "xſK!".as_bytes() {
+        let excluded = |b: u8| {
+            b == rare
+                || (rare.is_ascii_alphabetic() && b.eq_ignore_ascii_case(&rare))
+                || ("ſ".as_bytes().contains(&rare) && matches!(b, b'S' | b's'))
+                || ("K".as_bytes().contains(&rare) && matches!(b, b'K' | b'k'))
+        };
         let sample: Vec<_> = (0u16..256)
-            .filter(|&id| id != u16::from(rare) && !matches!(id as u8, b'K' | b'S' | b'k' | b's'))
-            .collect();
+            .filter(|&id| !excluded(id as u8))
+            .collect::<Vec<_>>()
+            .repeat(10);
         let index = TokenFrequencyIndex::build(&sample, view.num_tokens()).unwrap();
         let scan = ContainsScan::new_with_case_folding(
             b"XSK!",
@@ -869,8 +876,143 @@ fn unicode_cut_inside_a_character_matches_in_both_directions() {
             index.as_view(),
         )
         .unwrap();
+        assert!(
+            scan.probe_cover().unwrap().contains(u16::from(rare)),
+            "expected rare byte {rare:#04x} in probe cover {:?}",
+            scan.probe_cover()
+        );
         let mut got = Vec::new();
         scan.scan(&codes, &offsets, &mut got);
         assert_eq!(got, [0, 1, 2, 3], "rare byte {rare}");
     }
+}
+
+#[test]
+fn unicode_simple_lower_cut_inside_aliases_selects_intended_probe() {
+    use crate::search::CaseFolding;
+    let dict = crate::test_corpus::complete_dictionary(&[]);
+    let view = dict.as_view();
+    let rows = [
+        "xİK!", "xIK!", "Xİk!", "xxik!!", "xıK!", "xİ™!", "İK!", "xİK", "xİ", "K!",
+    ];
+    let mut codes = Vec::new();
+    let mut offsets = vec![0u32];
+    for row in rows {
+        codes.extend(tokenize(row.as_bytes(), view));
+        offsets.push(codes.len() as u32);
+    }
+    for &rare in "xİK!".as_bytes() {
+        let excluded = |b: u8| {
+            b == rare
+                || (rare.is_ascii_alphabetic() && b.eq_ignore_ascii_case(&rare))
+                || ("İ".as_bytes().contains(&rare) && matches!(b, b'I' | b'i'))
+                || ("K".as_bytes().contains(&rare) && matches!(b, b'K' | b'k'))
+        };
+        let sample: Vec<_> = (0u16..256)
+            .filter(|&id| !excluded(id as u8))
+            .collect::<Vec<_>>()
+            .repeat(10);
+        let index = TokenFrequencyIndex::build(&sample, view.num_tokens()).unwrap();
+        let scan = ContainsScan::new_with_case_folding(
+            b"XIK!",
+            CaseFolding::UnicodeSimpleLower,
+            view,
+            index.as_view(),
+        )
+        .unwrap();
+        assert!(
+            scan.probe_cover().unwrap().contains(u16::from(rare)),
+            "expected rare byte {rare:#04x} in probe cover {:?}",
+            scan.probe_cover()
+        );
+        let mut got = Vec::new();
+        scan.scan(&codes, &offsets, &mut got);
+        assert_eq!(got, [0, 1, 2, 3], "rare byte {rare}");
+    }
+}
+
+#[test]
+fn expanded_width_boundary_for_unicode_aliases() {
+    use crate::search::CaseFolding;
+    let dict = crate::test_corpus::complete_dictionary(&[]);
+    let view = dict.as_view();
+    let freqs = TokenFrequencyIndex::build(&[], view.num_tokens()).unwrap();
+
+    // (mode, alias byte, alias width)
+    let cases = [
+        (CaseFolding::UnicodeSimple, b's', 2usize),
+        (CaseFolding::UnicodeSimple, b'k', 3usize),
+        (CaseFolding::UnicodeSimpleLower, b'i', 2usize),
+        (CaseFolding::UnicodeSimpleLower, b'k', 3usize),
+    ];
+    for (mode, byte, width) in cases {
+        let count = ContainsScan::MAX_PATTERN_LEN / width;
+        let rem = ContainsScan::MAX_PATTERN_LEN % width;
+        let mut exact_max = vec![byte; count];
+        exact_max.resize(count + rem, b'b');
+        assert!(
+            ContainsScan::new_with_case_folding(&exact_max, mode, view, freqs.as_view()).is_ok(),
+            "{mode:?} byte {byte} exact max"
+        );
+        let mut over = exact_max;
+        over.push(b'b');
+        assert_eq!(
+            ContainsScan::new_with_case_folding(&over, mode, view, freqs.as_view()).unwrap_err(),
+            ContainsError::PatternTooLong {
+                length: ContainsScan::MAX_PATTERN_LEN + 1,
+                max: ContainsScan::MAX_PATTERN_LEN,
+            },
+            "{mode:?} byte {byte} over max"
+        );
+    }
+}
+
+/// Regression test for exponential edge blowup on dense case-variant
+/// dictionaries (32,768 length-16 spellings of `a[aA]{15}` with a long folded
+/// run of `a`s). Must stay bounded in time and memory and match the oracle.
+#[test]
+fn dense_case_variant_dictionary_stays_bounded_and_exact() {
+    use crate::search::CaseFolding;
+
+    let mut variants: Vec<[u8; 16]> = Vec::with_capacity(1 << 15);
+    for mask in 0u16..(1 << 15) {
+        let mut tok = [b'a'; 16];
+        for bit in 0..15 {
+            if (mask >> bit) & 1 != 0 {
+                tok[bit + 1] = b'A';
+            }
+        }
+        variants.push(tok);
+    }
+    let extra: Vec<&[u8]> = variants.iter().map(|t| t.as_slice()).collect();
+    let dict = crate::test_corpus::complete_dictionary(&extra);
+    let view = dict.as_view();
+
+    let pattern = vec![b'a'; 4096];
+    let matching_row: Vec<u8> = (0..4096)
+        .map(|i| if i % 3 == 0 { b'A' } else { b'a' })
+        .collect();
+    let short_row = vec![b'a'; 4095];
+    let broken_row = {
+        let mut r = matching_row.clone();
+        r[2048] = b'b';
+        r
+    };
+    let rows: [&[u8]; 3] = [&matching_row, &short_row, &broken_row];
+    let mut codes = Vec::new();
+    let mut offsets = vec![0u32];
+    for row in rows {
+        codes.extend(tokenize(row, view));
+        offsets.push(codes.len() as u32);
+    }
+    let scan = ContainsScan::new_sampled_with_case_folding(
+        &pattern,
+        CaseFolding::UnicodeSimple,
+        view,
+        &codes,
+    )
+    .unwrap();
+    let mut got = Vec::new();
+    scan.scan(&codes, &offsets, &mut got);
+    assert_eq!(got, [0]);
 }

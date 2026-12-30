@@ -203,13 +203,7 @@ impl<'d> ContainsScan<'d> {
         dict: CompactDictionaryView<'d>,
         frequencies: TokenFrequencyIndexView<'_>,
     ) -> Result<Self, ContainsError> {
-        case_folding.validate_pattern(pattern)?;
-        if pattern.len() > Self::MAX_PATTERN_LEN {
-            return Err(ContainsError::PatternTooLong {
-                length: pattern.len(),
-                max: Self::MAX_PATTERN_LEN,
-            });
-        }
+        validate_single_pattern(pattern, case_folding)?;
         check_frequencies(dict, frequencies)?;
         if pattern.is_empty() {
             return Ok(Self {
@@ -217,23 +211,36 @@ impl<'d> ContainsScan<'d> {
                 query: Query::Everything,
             });
         }
-        let isa = scan::detect_isa();
         let graph = Graph::new(dict, pattern, case_folding)?;
-        // Planning and verification share one list of edges, which the cut indexes.
-        let edges = graph.edges();
-        let plan = plan::select(&edges, graph.sink(), frequencies, isa);
-        debug_assert!(!plan.cover.is_empty(), "empty cover for {pattern:?}");
-        Ok(Self {
+        Ok(Self::from_graph(graph, dict, frequencies))
+    }
+
+    fn from_graph(
+        graph: Graph<'_>,
+        dict: CompactDictionaryView<'d>,
+        frequencies: TokenFrequencyIndexView<'_>,
+    ) -> Self {
+        let isa = scan::detect_isa();
+        // Planning and edge indexing share one list of edges, then `graph` is
+        // moved into `HitVerifier` without cloning its walk tables.
+        let (plan, token_edges) = {
+            let edges = graph.edges();
+            let plan = plan::select(&edges, graph.sink(), frequencies, isa);
+            debug_assert!(!plan.cover.is_empty());
+            let token_edges = HitVerifier::index_edges(&graph, &edges, &plan.cut);
+            (plan, token_edges)
+        };
+        Self {
             dict,
             query: Query::Scan(Arc::new(Prepared {
                 matcher: scan::prepare(isa, plan.matcher, &plan.cover),
                 probe_cover: plan.cover,
                 isa,
                 kind: plan.matcher,
-                verifier: HitVerifier::new(&graph, &edges, &plan.cut),
+                verifier: HitVerifier::from_edges(graph, token_edges),
                 hit_density: fraction(plan.hits, frequencies.total_frequency()),
             })),
-        })
+        }
     }
 
     /// Prepares a scan for `pattern`, as [`new`](Self::new) does, with the token
@@ -275,9 +282,17 @@ impl<'d> ContainsScan<'d> {
         dict: CompactDictionaryView<'d>,
         codes: &[Token],
     ) -> Result<Self, ContainsError> {
+        validate_single_pattern(pattern, case_folding)?;
+        if pattern.is_empty() {
+            return Ok(Self {
+                dict,
+                query: Query::Everything,
+            });
+        }
+        let graph = Graph::new(dict, pattern, case_folding)?;
         let sample_len = (4 * codes.len().isqrt()).min(codes.len());
         let frequencies = TokenFrequencyIndex::sample_any(codes, dict.num_tokens(), sample_len);
-        Self::new_with_case_folding(pattern, case_folding, dict, frequencies.as_view())
+        Ok(Self::from_graph(graph, dict, frequencies.as_view()))
     }
 
     /// Appends to `out` the index of every row that contains the pattern, in
@@ -374,6 +389,19 @@ impl fmt::Debug for ContainsScan<'_> {
         }
         debug.finish_non_exhaustive()
     }
+}
+
+/// Validates a single pattern against `case_folding` and [`ContainsScan::MAX_PATTERN_LEN`].
+fn validate_single_pattern(pattern: &[u8], case_folding: CaseFolding) -> Result<(), ContainsError> {
+    case_folding.validate_pattern(pattern)?;
+    let expanded = case_folding.expanded_len(pattern);
+    if expanded > ContainsScan::MAX_PATTERN_LEN {
+        return Err(ContainsError::PatternTooLong {
+            length: expanded,
+            max: ContainsScan::MAX_PATTERN_LEN,
+        });
+    }
+    Ok(())
 }
 
 /// Rejects a frequency index that counts a different number of tokens than `dict`

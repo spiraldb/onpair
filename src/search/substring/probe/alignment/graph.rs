@@ -16,7 +16,7 @@
 //!
 //! The graph is stored in that shape: each node's greedy and range edge, and the
 //! alignment edges by length. Without the source and the sink, the greedy edges
-//! form a forest, which the cut solver relies on.
+//! form a forest.
 //!
 //! Every occurrence in a row is a source-to-sink path. The planner cuts all paths
 //! to choose the cover, and the verifier walks the same graph to confirm a hit.
@@ -77,6 +77,8 @@ pub(crate) enum EdgeKind<'g> {
     Single(Token),
     /// A contiguous range of tokens: a range edge.
     Range(TokenRange),
+    /// Disjoint contiguous ranges of tokens sharing the same graph endpoints.
+    Ranges(&'g [TokenRange]),
     /// An explicit list of tokens: an alignment edge.
     Set(&'g [Token]),
     /// An alignment edge with too many tokens to list: those ending with

@@ -55,6 +55,14 @@ impl CaseFolding {
         Ok(())
     }
 
+    /// Expanded graph width of `pattern`, counting each byte's longest spelling.
+    pub(super) fn expanded_len(self, pattern: &[u8]) -> usize {
+        if self == Self::Exact {
+            return pattern.len();
+        }
+        pattern.iter().map(|&b| self.class(b).width()).sum()
+    }
+
     #[inline]
     pub(super) fn class(self, byte: u8) -> ByteClass {
         if self == Self::Exact || !byte.is_ascii_alphabetic() {

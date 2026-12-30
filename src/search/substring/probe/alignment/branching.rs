@@ -13,14 +13,28 @@ use crate::search::CaseFolding;
 use crate::search::lookup::{narrow, prefix_range};
 use crate::search::substring::ContainsError;
 
+/// Maximum dictionary-narrowing steps spent on one pattern position when the
+/// sink is unreachable from the current DFS branch. Past this bound, remaining
+/// internal destinations are recorded as `UnenumeratedSet`, which stays sound
+/// because every edge entering the sink remains cuttable.
+const MAX_DFS_STEPS_PER_NODE: usize = 2048;
+
+/// Maximum total tokens stored across enumerated internal (`to != sink`) set
+/// edges in one graph. Past this budget, additional multi-token internal edges
+/// fall back to `UnenumeratedSet`.
+const MAX_INTERNAL_SET_TOKENS: usize = 262_144;
+
 /// Owned form of [`EdgeKind`] stored inside [`BranchingGraph`].
+#[derive(Clone, Copy)]
 enum OwnedEdgeKind {
     Single(Token),
     Range(TokenRange),
-    Set(Box<[Token]>),
+    Ranges(u32, u32),
+    Set(u32, u32),
     UnenumeratedSet,
 }
 
+#[derive(Clone, Copy)]
 struct OwnedEdge {
     from: u16,
     to: u16,
@@ -83,10 +97,7 @@ pub(crate) struct ByteWalk {
 
 impl ByteWalk {
     fn new(pattern: &[u8], case_folding: CaseFolding) -> Result<Self, ContainsError> {
-        let length = pattern
-            .iter()
-            .map(|&b| case_folding.class(b).width())
-            .sum::<usize>();
+        let length = case_folding.expanded_len(pattern);
         let sink = u16::try_from(length).map_err(|_| ContainsError::PatternTooLong {
             length,
             max: usize::from(u16::MAX),
@@ -121,6 +132,23 @@ impl ByteWalk {
             from = to;
         }
         Ok(Self { nodes, sink })
+    }
+
+    /// Shortest forward byte distance from each node to `sink`, capped at
+    /// `MAX_TOKEN_SIZE + 1`.
+    fn min_steps_to_sink(&self) -> Vec<u8> {
+        let cap = (MAX_TOKEN_SIZE + 1) as u8;
+        let mut dist = vec![cap; self.nodes.len()];
+        dist[usize::from(self.sink)] = 0;
+        for u in (0..usize::from(self.sink)).rev() {
+            let step = self.nodes[u].forward;
+            let mut best = dist[usize::from(step.next)].saturating_add(1);
+            if step.alternative != 0 {
+                best = best.min(dist[usize::from(step.via)].saturating_add(1));
+            }
+            dist[u] = best.min(cap);
+        }
+        dist
     }
 
     #[inline]
@@ -185,6 +213,8 @@ impl ByteWalk {
 pub(crate) struct BranchingGraph {
     pub(crate) walk: ByteWalk,
     edges: Vec<OwnedEdge>,
+    sets_pool: Vec<Token>,
+    ranges_pool: Vec<TokenRange>,
 }
 
 impl BranchingGraph {
@@ -205,25 +235,38 @@ impl BranchingGraph {
                 initial[usize::from(byte)] = Some(range);
             }
         }
+        let min_steps_to_sink = spelling.min_steps_to_sink();
         let mut edges = Vec::new();
+        let mut sets_pool = Vec::new();
+        let mut ranges_pool = Vec::new();
         let mut reachable = vec![false; spelling.nodes.len()];
-        Self::collect_starts(&mut edges, dict, &spelling, &mut reachable);
+        Self::collect_starts(&mut edges, &mut sets_pool, dict, &spelling, &mut reachable);
         reachable[0] = true;
+        let mut internal_set_budget = MAX_INTERNAL_SET_TOKENS;
         for from in 0..spelling.sink {
             if reachable[usize::from(from)] {
                 DfsCtx {
                     dict,
                     initial: &mut initial,
                     spelling: &spelling,
+                    min_steps_to_sink: &min_steps_to_sink,
                     from,
                     edges: &mut edges,
+                    sets_pool: &mut sets_pool,
+                    ranges_pool: &mut ranges_pool,
                     reachable: &mut reachable,
+                    internal_set_budget: &mut internal_set_budget,
+                    internal: Vec::new(),
+                    sink_ranges: Vec::new(),
+                    steps: 0,
                 }
                 .run_from(from);
             }
         }
         Ok(Self {
             edges,
+            sets_pool,
+            ranges_pool,
             walk: spelling,
         })
     }
@@ -234,7 +277,14 @@ impl BranchingGraph {
             let kind = match edge.kind {
                 OwnedEdgeKind::Single(tok) => EdgeKind::Single(tok),
                 OwnedEdgeKind::Range(range) => EdgeKind::Range(range),
-                OwnedEdgeKind::Set(ref tokens) => EdgeKind::Set(tokens),
+                OwnedEdgeKind::Ranges(start, len) => {
+                    let start = start as usize;
+                    EdgeKind::Ranges(&self.ranges_pool[start..start + len as usize])
+                }
+                OwnedEdgeKind::Set(start, len) => {
+                    let start = start as usize;
+                    EdgeKind::Set(&self.sets_pool[start..start + len as usize])
+                }
                 OwnedEdgeKind::UnenumeratedSet => EdgeKind::UnenumeratedSet,
             };
             Edge {
@@ -249,6 +299,7 @@ impl BranchingGraph {
     /// or leave a partial match at its end, possibly partway through UTF-8.
     fn collect_starts(
         edges: &mut Vec<OwnedEdge>,
+        sets_pool: &mut Vec<Token>,
         dict: CompactDictionaryView<'_>,
         spelling: &ByteWalk,
         reachable: &mut [bool],
@@ -290,39 +341,165 @@ impl BranchingGraph {
         });
         for (to, tokens) in overlaps {
             reachable[usize::from(to)] = true;
-            Self::add_start(edges, to, tokens);
+            Self::add_start(edges, sets_pool, to, tokens);
         }
         if !contained.is_empty() {
-            Self::add_start(edges, spelling.sink, Some(contained));
+            Self::add_start(edges, sets_pool, spelling.sink, Some(contained));
         }
     }
 
-    fn add_start(edges: &mut Vec<OwnedEdge>, to: u16, tokens: Option<Vec<Token>>) {
+    fn add_start(
+        edges: &mut Vec<OwnedEdge>,
+        sets_pool: &mut Vec<Token>,
+        to: u16,
+        tokens: Option<Vec<Token>>,
+    ) {
         let kind = match tokens {
-            Some(tokens) => OwnedEdgeKind::Set(tokens.into_boxed_slice()),
+            Some(tokens) => push_set(sets_pool, &tokens),
             None => OwnedEdgeKind::UnenumeratedSet,
         };
         edges.push(OwnedEdge { from: 0, to, kind });
     }
 }
 
+fn push_set(sets_pool: &mut Vec<Token>, tokens: &[Token]) -> OwnedEdgeKind {
+    if let [tok] = tokens {
+        return OwnedEdgeKind::Single(*tok);
+    }
+    let start = sets_pool.len() as u32;
+    sets_pool.extend_from_slice(tokens);
+    OwnedEdgeKind::Set(start, tokens.len() as u32)
+}
+
 struct DfsCtx<'a, 'd> {
     dict: CompactDictionaryView<'d>,
     initial: &'a mut [Option<TokenRange>; 256],
     spelling: &'a ByteWalk,
+    min_steps_to_sink: &'a [u8],
     from: u16,
     edges: &'a mut Vec<OwnedEdge>,
+    sets_pool: &'a mut Vec<Token>,
+    ranges_pool: &'a mut Vec<TokenRange>,
     reachable: &'a mut [bool],
+    internal_set_budget: &'a mut usize,
+    internal: Vec<(u16, Option<Vec<Token>>)>,
+    sink_ranges: Vec<TokenRange>,
+    steps: usize,
 }
 
 impl DfsCtx<'_, '_> {
     fn run_from(&mut self, node: u16) {
         let step = self.spelling.nodes[usize::from(node)].forward;
         for (byte, next) in step.spellings() {
+            self.steps += 1;
             let sub = *self.initial[usize::from(byte)]
                 .get_or_insert_with(|| prefix_range(self.dict, &[byte]));
             if !sub.is_empty() {
                 self.run(sub, 1, next);
+            }
+        }
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        for (to, tokens) in self.internal.drain(..) {
+            self.reachable[usize::from(to)] = true;
+            let kind = match tokens {
+                Some(mut list) => {
+                    if list.len() > 1 {
+                        list.sort_unstable();
+                        list.dedup();
+                    }
+                    if list.len() == 1 {
+                        OwnedEdgeKind::Single(list[0])
+                    } else if list.len() <= MAX_ENUMERATED_TOKENS
+                        && list.len() <= *self.internal_set_budget
+                    {
+                        *self.internal_set_budget -= list.len();
+                        push_set(self.sets_pool, &list)
+                    } else {
+                        OwnedEdgeKind::UnenumeratedSet
+                    }
+                }
+                None => OwnedEdgeKind::UnenumeratedSet,
+            };
+            self.edges.push(OwnedEdge {
+                from: self.from,
+                to,
+                kind,
+            });
+        }
+        if !self.sink_ranges.is_empty() {
+            if self.sink_ranges.len() > 1 {
+                self.sink_ranges.sort_unstable_by_key(|r| (r.begin, r.last));
+                self.sink_ranges.dedup();
+            }
+            let kind = if self.sink_ranges.len() == 1 {
+                OwnedEdgeKind::Range(self.sink_ranges[0])
+            } else {
+                let start = self.ranges_pool.len() as u32;
+                let len = self.sink_ranges.len() as u32;
+                self.ranges_pool.extend_from_slice(&self.sink_ranges);
+                OwnedEdgeKind::Ranges(start, len)
+            };
+            self.edges.push(OwnedEdge {
+                from: self.from,
+                to: self.spelling.sink,
+                kind,
+            });
+            self.sink_ranges.clear();
+        }
+    }
+
+    fn record_internal(&mut self, to: u16, token: Token) {
+        if let Some((_, tokens)) = self.internal.iter_mut().find(|e| e.0 == to) {
+            if let Some(list) = tokens {
+                if list.len() < MAX_ENUMERATED_TOKENS {
+                    list.push(token);
+                } else {
+                    *tokens = None;
+                }
+            }
+        } else {
+            self.internal.push((to, Some(vec![token])));
+        }
+    }
+
+    /// Marks every internal node reachable from `start` within `remaining`
+    /// forward byte steps as `UnenumeratedSet` from `self.from`.
+    fn mark_tail_unenumerated(&mut self, start: u16, remaining: usize) {
+        let mut queue = Vec::new();
+        let mut seen: Vec<(u16, usize)> = Vec::new();
+        queue.push((start, remaining));
+        while let Some((cur, left)) = queue.pop() {
+            if left == 0 {
+                continue;
+            }
+            let step = self.spelling.nodes[usize::from(cur)].forward;
+            for next in [Some(step.next), (step.alternative != 0).then_some(step.via)]
+                .into_iter()
+                .flatten()
+            {
+                debug_assert_ne!(next, self.spelling.sink);
+                if let Some((_, tokens)) = self.internal.iter_mut().find(|e| e.0 == next) {
+                    *tokens = None;
+                } else {
+                    self.internal.push((next, None));
+                }
+                let next_left = left - 1;
+                if next_left > 0 {
+                    match seen.iter_mut().find(|e| e.0 == next) {
+                        Some((_, prev)) if *prev >= next_left => {}
+                        Some((_, prev)) => {
+                            *prev = next_left;
+                            queue.push((next, next_left));
+                        }
+                        None => {
+                            seen.push((next, next_left));
+                            queue.push((next, next_left));
+                        }
+                    }
+                }
             }
         }
     }
@@ -332,11 +509,7 @@ impl DfsCtx<'_, '_> {
     fn run(&mut self, range: TokenRange, depth: usize, node: u16) -> bool {
         let exact = self.dict.token_len(range.begin) == depth;
         if node == self.spelling.sink {
-            self.edges.push(OwnedEdge {
-                from: self.from,
-                to: node,
-                kind: OwnedEdgeKind::Range(range),
-            });
+            self.sink_ranges.push(range);
             // Longer tokens require more row bytes. Only an exact token
             // rules out a shorter greedy encoding if the row ends here.
             return exact;
@@ -344,21 +517,24 @@ impl DfsCtx<'_, '_> {
 
         let mut covered = depth < MAX_TOKEN_SIZE;
         if covered {
-            let step = self.spelling.nodes[usize::from(node)].forward;
-            for (byte, next) in step.spellings() {
-                let sub = narrow(self.dict, range, depth, byte);
-                if sub.is_empty() || !self.run(sub, depth + 1, next) {
-                    covered = false;
+            let sink_unreachable =
+                depth + usize::from(self.min_steps_to_sink[usize::from(node)]) > MAX_TOKEN_SIZE;
+            if sink_unreachable && self.steps >= MAX_DFS_STEPS_PER_NODE {
+                self.mark_tail_unenumerated(node, MAX_TOKEN_SIZE - depth);
+                covered = false;
+            } else {
+                let step = self.spelling.nodes[usize::from(node)].forward;
+                for (byte, next) in step.spellings() {
+                    self.steps += 1;
+                    let sub = narrow(self.dict, range, depth, byte);
+                    if sub.is_empty() || !self.run(sub, depth + 1, next) {
+                        covered = false;
+                    }
                 }
             }
         }
         if exact && !covered {
-            self.reachable[usize::from(node)] = true;
-            self.edges.push(OwnedEdge {
-                from: self.from,
-                to: node,
-                kind: OwnedEdgeKind::Single(range.begin),
-            });
+            self.record_internal(node, range.begin);
         }
         exact || covered
     }

@@ -103,6 +103,10 @@ pub(super) fn edge_frequency(edge: &Edge<'_>, frequencies: TokenFrequencyIndexVi
     match edge.kind {
         EdgeKind::Single(token) => frequencies.frequency(token),
         EdgeKind::Range(range) => frequencies.range_frequency(range),
+        EdgeKind::Ranges(ranges) => ranges
+            .iter()
+            .map(|&range| frequencies.range_frequency(range))
+            .sum(),
         EdgeKind::Set(tokens) => tokens
             .iter()
             .map(|&token| frequencies.frequency(token))
@@ -171,6 +175,7 @@ impl CutWeights {
         let (points, ranges) = match edge.kind {
             EdgeKind::Single(_) => (1, 0),
             EdgeKind::Range(_) => (0, 1),
+            EdgeKind::Ranges(ranges) => (0, ranges.len()),
             EdgeKind::Set(tokens) => (tokens.len(), 0),
             EdgeKind::UnenumeratedSet => (0, 0),
         };
@@ -250,11 +255,13 @@ mod tests {
         }
     }
 
-    /// The largest alignment graph at the largest code count stays within the cut
-    /// solver's i64 for every priced cut. Computed in u128, so a future limit
-    /// increase fails here instead of overflowing.
+    /// The largest exact alignment graph at the largest code count stays below
+    /// `INF_CAP` for every priced cut without needing rescaling. Computed in
+    /// `u128`, so a future limit increase fails here instead of overflowing.
     #[test]
     fn cut_weights_fit_the_solver() {
+        use crate::search::substring::probe::alignment::mincut::INF_CAP;
+
         let n = ContainsScan::MAX_PATTERN_LEN as u128;
         let codes = u128::from(u32::MAX);
         // At most 2n + 16 edges, each with frequency at most the code count.
@@ -272,7 +279,7 @@ mod tests {
                 let total = weights.hit.ceil() as u128 * edges * codes
                     + weights.point.ceil() as u128 * points
                     + weights.range.ceil() as u128 * ranges;
-                assert!(total < i64::MAX as u128, "{isa:?} {weights:?}: {total}");
+                assert!(total < INF_CAP as u128, "{isa:?} {weights:?}: {total}");
             }
         }
     }

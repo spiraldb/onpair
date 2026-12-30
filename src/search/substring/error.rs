@@ -3,15 +3,15 @@
 
 use std::fmt;
 
-/// Error returned when a substring query cannot be prepared.
+/// Error returned when a search query cannot be prepared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ContainsError {
-    /// The pattern is longer than the chosen implementation supports.
+    /// The pattern or combined alignment graph exceeds the supported limit.
     PatternTooLong {
-        /// Pattern length in bytes, including any case-folding expansion.
+        /// Expanded pattern length or combined graph positions.
         length: usize,
-        /// Maximum supported length in bytes.
+        /// Maximum supported length or position count.
         max: usize,
     },
     /// The frequency index counts a different number of tokens than the dictionary
@@ -40,7 +40,7 @@ impl fmt::Display for ContainsError {
             Self::PatternTooLong { length, max } => {
                 write!(
                     f,
-                    "substring pattern has {length} bytes; this implementation supports at most {max}"
+                    "pattern graph requires {length} positions; this implementation supports at most {max}"
                 )
             }
             Self::FrequencyIndexMismatch {
