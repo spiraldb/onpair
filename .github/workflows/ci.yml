@@ -91,7 +91,7 @@ jobs:
           - name: parse, decompress, clickbench
             filter: "tpch\\.rs::(parse|decompress_all)|clickbench\\.rs::"
           - name: tinystories
-            filter: "tinystories\\.rs::"
+            filter: "tinystories\\.rs::|search\\.rs::"
     runs-on:
       - runs-on=${{ github.run_id }}
       - family=c7i.8xlarge

@@ -22,9 +22,12 @@
 //! edge at almost every offset, but a hit is tried only on its cut edges, usually
 //! few.
 
+use std::cmp::Reverse;
+use std::collections::HashMap;
+
 use super::alignment::{ByteWalk, Graph};
 use crate::core::dictionary::{CompactDictionaryView, DictionaryView};
-use crate::core::types::Token;
+use crate::core::types::{Token, TokenRange};
 use crate::search::substring::probe::alignment::graph::{
     AlignmentGraph, Edge as GraphEdge, EdgeKind, Node, Overlap,
 };
@@ -78,20 +81,169 @@ struct Edge {
     to: u16,
 }
 
+/// Candidate count above which a branching token or group indexes its edges
+/// by the next/previous row byte so hits avoid scanning unrelated alternatives.
+const DISPATCH_THRESHOLD: usize = 8;
+
+/// Cap on the number of 2 KiB neighbor-byte dispatch tables per verifier so
+/// memory stays strictly bounded even with many distinct medium-fanout groups.
+const MAX_DISPATCH_TABLES: usize = 256;
+
+/// Sentinel for absent range/dispatch group indices.
+const NO_GROUP: u32 = u32::MAX;
+
+/// A unique [`TokenRange`] shared by one or more branching cut edges.
+/// Prefix ranges in a sorted dictionary are laminar (disjoint or nested), so
+/// `parent` chains from each token's innermost range out to every enclosing one.
+#[derive(Debug, Clone, Copy)]
+struct RangeGroup {
+    range: TokenRange,
+    edges_start: u32,
+    edges_len: u32,
+    parent: u32,
+    dispatch: u32,
+}
+
+/// A shared `Set` slice from a branching cut, interned by slice identity so
+/// alternatives sharing an overlap set do not duplicate `(Token, Edge)` pairs.
+#[derive(Debug, Clone, Copy)]
+struct SetGroup {
+    edges_start: u32,
+    edges_len: u32,
+    dispatch: u32,
+}
+
+/// Neighbor-byte index for a large list of branching cut edges.
+/// Forward edges (`to != sink`) are bucketed by the first byte of `codes[hit + 1]`;
+/// backward edges (`to == sink`, so `from != SOURCE`) by the last byte of
+/// `codes[hit - 1]`.
+#[derive(Debug)]
+struct EdgeDispatch {
+    fwd_offsets: [u32; 257],
+    fwd_edges: Vec<Edge>,
+    bwd_offsets: [u32; 257],
+    bwd_edges: Vec<Edge>,
+}
+
+impl EdgeDispatch {
+    fn new(edges: &[Edge], walk: &ByteWalk) -> Self {
+        let mut fwd_deg = [0u32; 256];
+        let mut bwd_deg = [0u32; 256];
+        for &edge in edges {
+            if edge.to != walk.sink {
+                for (b, _) in walk.forward_step(edge.to).spellings() {
+                    fwd_deg[usize::from(b)] += 1;
+                }
+            } else {
+                debug_assert_ne!(edge.from, SOURCE);
+                for (b, _) in walk.backward_step(edge.from).spellings() {
+                    bwd_deg[usize::from(b)] += 1;
+                }
+            }
+        }
+        let mut fwd_offsets = [0u32; 257];
+        let mut bwd_offsets = [0u32; 257];
+        for i in 0..256 {
+            fwd_offsets[i + 1] = fwd_offsets[i] + fwd_deg[i];
+            bwd_offsets[i + 1] = bwd_offsets[i] + bwd_deg[i];
+        }
+        let mut fwd_cursor = [0u32; 256];
+        let mut bwd_cursor = [0u32; 256];
+        fwd_cursor.copy_from_slice(&fwd_offsets[..256]);
+        bwd_cursor.copy_from_slice(&bwd_offsets[..256]);
+
+        let mut fwd_edges = vec![NONE; fwd_offsets[256] as usize];
+        let mut bwd_edges = vec![NONE; bwd_offsets[256] as usize];
+        for &edge in edges {
+            if edge.to != walk.sink {
+                for (b, _) in walk.forward_step(edge.to).spellings() {
+                    let pos = fwd_cursor[usize::from(b)] as usize;
+                    fwd_cursor[usize::from(b)] += 1;
+                    fwd_edges[pos] = edge;
+                }
+            } else {
+                for (b, _) in walk.backward_step(edge.from).spellings() {
+                    let pos = bwd_cursor[usize::from(b)] as usize;
+                    bwd_cursor[usize::from(b)] += 1;
+                    bwd_edges[pos] = edge;
+                }
+            }
+        }
+        Self {
+            fwd_offsets,
+            fwd_edges,
+            bwd_offsets,
+            bwd_edges,
+        }
+    }
+
+    #[inline]
+    fn check(
+        &self,
+        next_byte: Option<u8>,
+        prev_byte: Option<u8>,
+        mut passes: impl FnMut(Edge) -> bool,
+    ) -> bool {
+        if let Some(nb) = next_byte {
+            let start = self.fwd_offsets[usize::from(nb)] as usize;
+            let end = self.fwd_offsets[usize::from(nb) + 1] as usize;
+            if self.fwd_edges[start..end].iter().any(|&e| passes(e)) {
+                return true;
+            }
+        }
+        if let Some(pb) = prev_byte {
+            let start = self.bwd_offsets[usize::from(pb)] as usize;
+            let end = self.bwd_offsets[usize::from(pb) + 1] as usize;
+            if self.bwd_edges[start..end].iter().any(|&e| passes(e)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Metadata for a `LISTED` token's point edges (used on branching cuts when a
+/// single token has many point cut edges).
+#[derive(Debug, Clone, Copy)]
+struct ListedRun {
+    token: Token,
+    start: u32,
+    len: u32,
+    dispatch: u32,
+}
+
 /// The edges each token is on, looked up by token.
 ///
-/// A dense array holds, per token, one edge or a sentinel. The cut
-/// edges of a `LISTED` token are in a separate list sorted by token: a hit is tried
-/// only on those, while backward walks need only the dense array. Real edges have
+/// A dense array holds, per token, one edge or a sentinel. Real edges have
 /// `from < to`, so the sentinels cannot be mistaken for them.
+///
+/// For exact single-pattern graphs, `listed` holds the cut edges of `LISTED`
+/// tokens sorted by token. For branching graphs, range edges and shared set
+/// slices are interned into `range_groups` / `set_groups` so identical ranges
+/// across thousands of alternatives are never expanded per token, and
+/// high-fanout lists are indexed by neighbor byte in `dispatches`.
 #[derive(Debug, Default)]
 pub(super) struct TokenEdges {
     /// The token at index zero of the dense arrays.
     first_token: Token,
     /// One edge or sentinel per token from `first_token` to the last token on an edge.
     single: Vec<Edge>,
-    /// The cut edges of `LISTED` tokens, sorted by token.
+    /// The cut edges of `LISTED` tokens (exact mode), sorted by token.
     listed: Vec<(Token, Edge)>,
+    /// Branching mode: per-token point-edge runs (sorted by token) into `group_edges`.
+    listed_runs: Vec<ListedRun>,
+    /// Branching mode: innermost `RangeGroup` index per token (`NO_GROUP` if none).
+    innermost_range: Vec<u32>,
+    /// Branching mode: interned range groups with laminar parent links.
+    range_groups: Vec<RangeGroup>,
+    /// Branching mode: `(token, set_group_id)` sorted by token for shared set slices.
+    token_set_groups: Vec<(Token, u32)>,
+    /// Branching mode: interned shared set groups.
+    set_groups: Vec<SetGroup>,
+    /// Flat edge storage shared by `listed_runs`, `range_groups`, and `set_groups`.
+    group_edges: Vec<Edge>,
+    /// Neighbor-byte dispatch tables for high-fanout groups/runs.
+    dispatches: Vec<EdgeDispatch>,
 }
 
 /// Sentinel for a token on no edge.
@@ -111,27 +263,15 @@ const LISTED: Edge = Edge {
 };
 
 impl TokenEdges {
-    /// Indexes the tokens of `edges`, and lists for `LISTED` tokens the edges that
-    /// `cut` indexes. `sink` identifies complete matches. Tokens go straight into the
-    /// dense arrays, so only the cut edges of `LISTED` tokens are sorted.
+    /// Indexes the tokens of `edges` for exact `TokenWalk` verification, and
+    /// lists for `LISTED` tokens the edges that `cut` indexes.
     fn new(edges: &[GraphEdge<'_>], cut: &[u32], sink: u16) -> Self {
-        Self::index(edges.iter(), edges, cut, sink)
-    }
-
-    // The exact verifier needs every edge for backward walks. Byte walks
-    // only need the cut edges to anchor each hit.
-    fn index<'a>(
-        indexed: impl Iterator<Item = &'a GraphEdge<'a>> + Clone,
-        edges: &[GraphEdge<'_>],
-        cut: &[u32],
-        sink: u16,
-    ) -> Self {
         let complete = Edge {
             from: SOURCE,
             to: sink,
         };
-        let Some((first_token, last_token)) = indexed
-            .clone()
+        let Some((first_token, last_token)) = edges
+            .iter()
             .filter_map(token_bounds)
             .reduce(|(lo, hi), (first, last)| (lo.min(first), hi.max(last)))
         else {
@@ -141,9 +281,9 @@ impl TokenEdges {
         let mut index = Self {
             first_token,
             single: vec![NONE; span],
-            listed: Vec::new(),
+            ..Self::default()
         };
-        for graph_edge in indexed {
+        for graph_edge in edges {
             let edge = endpoints(graph_edge);
             for_each_token(graph_edge, |token| {
                 let at = usize::from(token - first_token);
@@ -168,6 +308,249 @@ impl TokenEdges {
         }
         index.listed.sort_unstable();
         index.listed.dedup();
+        index
+    }
+
+    /// Indexes only the cut edges of a branching graph without expanding
+    /// repeated `Range` or shared `Set` edges per token.
+    fn index_branching(edges: &[GraphEdge<'_>], cut: &[u32], walk: &ByteWalk) -> Self {
+        let complete = Edge {
+            from: SOURCE,
+            to: walk.sink,
+        };
+        let Some((first_token, last_token)) = cut
+            .iter()
+            .filter_map(|&at| token_bounds(&edges[at as usize]))
+            .reduce(|(lo, hi), (first, last)| (lo.min(first), hi.max(last)))
+        else {
+            return Self::default();
+        };
+        let span = usize::from(last_token - first_token) + 1;
+        let mut index = Self {
+            first_token,
+            single: vec![NONE; span],
+            ..Self::default()
+        };
+
+        // Separate cut edges: complete edges mark COMPLETE immediately; single
+        // tokens go into `point_pairs`; shared Set slices into `set_map`;
+        // Range/Ranges into `range_pairs`.
+        type SetBuckets<'a> = HashMap<(usize, usize), (&'a [Token], Vec<Edge>)>;
+        let mut point_pairs: Vec<(Token, Edge)> = Vec::new();
+        let mut range_pairs: Vec<(TokenRange, Edge)> = Vec::new();
+        let mut set_buckets: SetBuckets<'_> = HashMap::new();
+
+        let record_single = |single: &mut [Edge], token: Token, edge: Edge| {
+            let slot = &mut single[usize::from(token - first_token)];
+            *slot = match *slot {
+                COMPLETE => COMPLETE,
+                NONE => edge,
+                held if held == edge => held,
+                _ => LISTED,
+            };
+        };
+
+        for &at in cut {
+            let graph_edge = &edges[at as usize];
+            let edge = endpoints(graph_edge);
+            if edge == complete {
+                for_each_token(graph_edge, |token| {
+                    index.single[usize::from(token - first_token)] = COMPLETE;
+                });
+                continue;
+            }
+            match graph_edge.kind {
+                EdgeKind::Single(token) => {
+                    record_single(&mut index.single, token, edge);
+                    point_pairs.push((token, edge));
+                }
+                EdgeKind::Range(range) => {
+                    range_pairs.push((range, edge));
+                }
+                EdgeKind::Ranges(ranges) => {
+                    for &range in ranges {
+                        range_pairs.push((range, edge));
+                    }
+                }
+                EdgeKind::Set(tokens) => {
+                    let key = (tokens.as_ptr() as usize, tokens.len());
+                    set_buckets
+                        .entry(key)
+                        .or_insert_with(|| (tokens, Vec::new()))
+                        .1
+                        .push(edge);
+                }
+                EdgeKind::UnenumeratedSet => {}
+            }
+        }
+
+        // Intern shared Set slices. Single-edge sets go straight into `single`
+        // (and `point_pairs` only if the token turns LISTED); multi-edge sets
+        // share a `SetGroup`.
+        let mut set_entries: Vec<(&[Token], Vec<Edge>)> = set_buckets.into_values().collect();
+        set_entries.sort_unstable_by_key(|(tokens, _)| (tokens.first().copied(), tokens.len()));
+        for (tokens, mut group_edges) in set_entries {
+            group_edges.sort_unstable();
+            group_edges.dedup();
+            if group_edges.len() == 1 {
+                let edge = group_edges[0];
+                for &token in tokens {
+                    record_single(&mut index.single, token, edge);
+                    point_pairs.push((token, edge));
+                }
+            } else {
+                let group_id = index.set_groups.len() as u32;
+                let edges_start = index.group_edges.len() as u32;
+                let edges_len = group_edges.len() as u32;
+                let dispatch = maybe_dispatch(&mut index.dispatches, &group_edges, walk);
+                index.group_edges.extend_from_slice(&group_edges);
+                index.set_groups.push(SetGroup {
+                    edges_start,
+                    edges_len,
+                    dispatch,
+                });
+                for &token in tokens {
+                    let slot = &mut index.single[usize::from(token - first_token)];
+                    if *slot != COMPLETE {
+                        *slot = LISTED;
+                        index.token_set_groups.push((token, group_id));
+                    }
+                }
+            }
+        }
+        index.token_set_groups.sort_unstable();
+        index.token_set_groups.dedup();
+
+        // Intern Range/Ranges cut edges by unique TokenRange and build the
+        // laminar parent tree + per-token innermost range in O(span + groups).
+        if !range_pairs.is_empty() {
+            range_pairs.sort_unstable_by_key(|&(r, e)| (r.begin, Reverse(r.last), e));
+            range_pairs.dedup();
+
+            let mut i = 0;
+            while i < range_pairs.len() {
+                let range = range_pairs[i].0;
+                let mut j = i + 1;
+                while j < range_pairs.len() && range_pairs[j].0 == range {
+                    j += 1;
+                }
+                let edges_start = index.group_edges.len() as u32;
+                let edges_len = (j - i) as u32;
+                index
+                    .group_edges
+                    .extend(range_pairs[i..j].iter().map(|&(_, e)| e));
+                let dispatch = maybe_dispatch(
+                    &mut index.dispatches,
+                    &index.group_edges
+                        [edges_start as usize..edges_start as usize + edges_len as usize],
+                    walk,
+                );
+                index.range_groups.push(RangeGroup {
+                    range,
+                    edges_start,
+                    edges_len,
+                    parent: NO_GROUP,
+                    dispatch,
+                });
+                i = j;
+            }
+
+            // Compute laminar parent links in O(groups).
+            let mut stack: Vec<u32> = Vec::new();
+            for g_idx in 0..index.range_groups.len() {
+                let range = index.range_groups[g_idx].range;
+                while let Some(&top) = stack.last() {
+                    if index.range_groups[top as usize].range.last < range.begin {
+                        stack.pop();
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(&parent) = stack.last() {
+                    debug_assert!(index.range_groups[parent as usize].range.last >= range.last);
+                    index.range_groups[g_idx].parent = parent;
+                }
+                stack.push(g_idx as u32);
+            }
+
+            // Sweep token IDs in O(span + groups) to populate `innermost_range`
+            // and update `single`.
+            let mut innermost = vec![NO_GROUP; span];
+            stack.clear();
+            let mut next_g = 0usize;
+            let mut any_listed_range = false;
+            for offset in 0..span {
+                let tok = first_token + offset as Token;
+                while let Some(&top) = stack.last() {
+                    if index.range_groups[top as usize].range.last < tok {
+                        stack.pop();
+                    } else {
+                        break;
+                    }
+                }
+                while next_g < index.range_groups.len()
+                    && index.range_groups[next_g].range.begin == tok
+                {
+                    stack.push(next_g as u32);
+                    next_g += 1;
+                }
+                if let Some(&top) = stack.last() {
+                    innermost[offset] = top;
+                    let group = index.range_groups[top as usize];
+                    let slot = &mut index.single[offset];
+                    if *slot != COMPLETE {
+                        if group.parent == NO_GROUP && group.edges_len == 1 {
+                            let edge = index.group_edges[group.edges_start as usize];
+                            *slot = match *slot {
+                                NONE => edge,
+                                held if held == edge => held,
+                                _ => LISTED,
+                            };
+                        } else {
+                            *slot = LISTED;
+                        }
+                        if *slot == LISTED {
+                            any_listed_range = true;
+                        }
+                    }
+                }
+            }
+            if any_listed_range {
+                index.innermost_range = innermost;
+            }
+        }
+
+        // Keep only point edges belonging to tokens that ended up LISTED,
+        // grouped per token with optional neighbor-byte dispatch.
+        point_pairs.retain(|&(token, _)| index.single[usize::from(token - first_token)] == LISTED);
+        point_pairs.sort_unstable();
+        point_pairs.dedup();
+        let mut i = 0;
+        while i < point_pairs.len() {
+            let token = point_pairs[i].0;
+            let mut j = i + 1;
+            while j < point_pairs.len() && point_pairs[j].0 == token {
+                j += 1;
+            }
+            let start = index.group_edges.len() as u32;
+            let len = (j - i) as u32;
+            index
+                .group_edges
+                .extend(point_pairs[i..j].iter().map(|&(_, e)| e));
+            let dispatch = maybe_dispatch(
+                &mut index.dispatches,
+                &index.group_edges[start as usize..start as usize + len as usize],
+                walk,
+            );
+            index.listed_runs.push(ListedRun {
+                token,
+                start,
+                len,
+                dispatch,
+            });
+            i = j;
+        }
+
         index
     }
 
@@ -196,6 +579,106 @@ impl TokenEdges {
             LISTED => self.check_listed(token, passes),
             edge => passes(edge),
         }
+    }
+
+    #[inline(always)]
+    fn check_branching(
+        &self,
+        token: Token,
+        ctx: RowHit<'_>,
+        mut passes: impl FnMut(Edge) -> bool,
+    ) -> bool {
+        match self.single(token) {
+            NONE => false,
+            COMPLETE => true,
+            LISTED => self.check_listed_branching(token, ctx, passes),
+            edge => passes(edge),
+        }
+    }
+
+    #[inline(never)]
+    fn check_listed_branching(
+        &self,
+        token: Token,
+        ctx: RowHit<'_>,
+        mut passes: impl FnMut(Edge) -> bool,
+    ) -> bool {
+        // Compute adjacent bytes lazily once when any dispatch table is present.
+        let mut neighbors: Option<(Option<u8>, Option<u8>)> = None;
+        let mut check_group = |start: u32, len: u32, dispatch: u32| -> bool {
+            if dispatch != NO_GROUP {
+                let (next_byte, prev_byte) = *neighbors.get_or_insert_with(|| ctx.neighbor_bytes());
+                self.dispatches[dispatch as usize].check(next_byte, prev_byte, &mut passes)
+            } else {
+                let start = start as usize;
+                self.group_edges[start..start + len as usize]
+                    .iter()
+                    .any(|&edge| passes(edge))
+            }
+        };
+
+        if let Ok(idx) = self.listed_runs.binary_search_by_key(&token, |r| r.token) {
+            let run = self.listed_runs[idx];
+            if check_group(run.start, run.len, run.dispatch) {
+                return true;
+            }
+        }
+        if !self.token_set_groups.is_empty() {
+            let first = self.token_set_groups.partition_point(|&(t, _)| t < token);
+            for &(_, group_id) in self.token_set_groups[first..]
+                .iter()
+                .take_while(|&&(t, _)| t == token)
+            {
+                let group = self.set_groups[group_id as usize];
+                if check_group(group.edges_start, group.edges_len, group.dispatch) {
+                    return true;
+                }
+            }
+        }
+        if !self.innermost_range.is_empty() {
+            let mut group_id = self.innermost_range[usize::from(token - self.first_token)];
+            while group_id != NO_GROUP {
+                let group = self.range_groups[group_id as usize];
+                if check_group(group.edges_start, group.edges_len, group.dispatch) {
+                    return true;
+                }
+                group_id = group.parent;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RowHit<'a> {
+    dict: CompactDictionaryView<'a>,
+    codes: &'a [Token],
+    row_start: usize,
+    row_end: usize,
+    hit: usize,
+}
+
+impl RowHit<'_> {
+    fn neighbor_bytes(self) -> (Option<u8>, Option<u8>) {
+        let nb = (self.hit + 1 < self.row_end)
+            .then(|| self.codes[self.hit + 1])
+            .filter(|&c| usize::from(c) < self.dict.num_tokens())
+            .and_then(|c| self.dict.token(c).first().copied());
+        let pb = (self.hit > self.row_start)
+            .then(|| self.codes[self.hit - 1])
+            .filter(|&c| usize::from(c) < self.dict.num_tokens())
+            .and_then(|c| self.dict.token(c).last().copied());
+        (nb, pb)
+    }
+}
+
+fn maybe_dispatch(dispatches: &mut Vec<EdgeDispatch>, edges: &[Edge], walk: &ByteWalk) -> u32 {
+    if edges.len() > DISPATCH_THRESHOLD && dispatches.len() < MAX_DISPATCH_TABLES {
+        let id = dispatches.len() as u32;
+        dispatches.push(EdgeDispatch::new(edges, walk));
+        id
+    } else {
+        NO_GROUP
     }
 }
 
@@ -262,22 +745,9 @@ impl HitVerifier {
     pub(super) fn new(graph: Graph<'_>, cut: &[u32]) -> Self {
         let token_edges = {
             let edges = graph.edges();
-            match &graph {
-                Graph::Exact(g, _) => TokenEdges::new(&edges, cut, g.sink()),
-                Graph::Branching(g) => {
-                    let indexed = cut.iter().map(|&at| &edges[at as usize]);
-                    TokenEdges::index(indexed, &edges, cut, g.walk.sink)
-                }
-            }
+            Self::index_edges(&graph, &edges, cut)
         };
-        let walk = match graph {
-            Graph::Exact(g, pattern) => Walk::Tokens(TokenWalk::new(g, pattern)),
-            Graph::Branching(g) => Walk::Bytes(g.walk),
-        };
-        Self {
-            edges: token_edges,
-            walk,
-        }
+        Self::from_edges(graph, token_edges)
     }
 
     pub(super) fn from_edges(graph: Graph<'_>, token_edges: TokenEdges) -> Self {
@@ -298,10 +768,7 @@ impl HitVerifier {
     ) -> TokenEdges {
         match graph {
             Graph::Exact(g, _) => TokenEdges::new(edges, cut, g.sink()),
-            Graph::Branching(g) => {
-                let indexed = cut.iter().map(|&at| &edges[at as usize]);
-                TokenEdges::index(indexed, edges, cut, g.walk.sink)
-            }
+            Graph::Branching(g) => TokenEdges::index_branching(edges, cut, &g.walk),
         }
     }
 
@@ -323,10 +790,21 @@ impl HitVerifier {
                     && (from == SOURCE
                         || walk.backward(from, hit, codes, row_start, dict, &self.edges))
             }),
-            Walk::Bytes(walk) => self.edges.check(token, |Edge { from, to }| {
-                (to == walk.sink || walk.walk::<true>(dict, &codes[hit + 1..row_end], to))
-                    && (from == SOURCE || walk.walk::<false>(dict, &codes[row_start..hit], from))
-            }),
+            Walk::Bytes(walk) => self.edges.check_branching(
+                token,
+                RowHit {
+                    dict,
+                    codes,
+                    row_start,
+                    row_end,
+                    hit,
+                },
+                |Edge { from, to }| {
+                    (to == walk.sink || walk.walk::<true>(dict, &codes[hit + 1..row_end], to))
+                        && (from == SOURCE
+                            || walk.walk::<false>(dict, &codes[row_start..hit], from))
+                },
+            ),
         }
     }
 }
@@ -476,7 +954,7 @@ pub(super) mod tests {
             edges: TokenEdges {
                 first_token: 0,
                 single: vec![whole; 1 << 16],
-                listed: Vec::new(),
+                ..TokenEdges::default()
             },
         }
     }

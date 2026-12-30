@@ -5,6 +5,9 @@
 //! Byte transitions let the verifier walk across token boundaries in either
 //! direction, even when a token ends partway through a UTF-8 alias.
 
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+
 use super::graph::{Edge, EdgeKind};
 use super::starts::{MAX_ENUMERATED_TOKENS, MAX_SINGLE_BYTE_TOKENS, token_at};
 use crate::core::dictionary::{CompactDictionaryView, DictionaryView};
@@ -44,7 +47,7 @@ struct OwnedEdge {
 /// One byte transition, in either direction. Case variants go to the same
 /// node. A Unicode alternative instead enters a chain of UTF-8 bytes.
 #[derive(Clone, Copy, Debug, Default)]
-struct Step {
+pub(crate) struct Step {
     byte: u8,
     other: u8,
     next: u16,
@@ -74,7 +77,7 @@ impl Step {
         }
     }
 
-    fn spellings(self) -> impl Iterator<Item = (u8, u16)> {
+    pub(crate) fn spellings(self) -> impl Iterator<Item = (u8, u16)> {
         std::iter::once((self.byte, self.next))
             .chain((self.other != self.byte).then_some((self.other, self.next)))
             .chain((self.alternative != 0).then_some((self.alternative, self.via)))
@@ -96,18 +99,41 @@ pub(crate) struct ByteWalk {
 }
 
 impl ByteWalk {
-    fn new(pattern: &[u8], case_folding: CaseFolding) -> Result<Self, ContainsError> {
-        let length = case_folding.expanded_len(pattern);
-        let sink = u16::try_from(length).map_err(|_| ContainsError::PatternTooLong {
-            length,
-            max: usize::from(u16::MAX),
-        })?;
-        let mut nodes = vec![Position::default(); length + 1];
+    fn new(patterns: &[&[u8]], case_folding: CaseFolding) -> Result<Self, ContainsError> {
+        // An n-byte spelling adds n - 1 internal nodes. Both endpoints are shared.
+        let mut length = 1usize;
+        for &pattern in patterns {
+            let width = case_folding.expanded_len(pattern);
+            length += width - 1;
+            if length > usize::from(u16::MAX) {
+                return Err(ContainsError::PatternTooLong {
+                    length,
+                    max: usize::from(u16::MAX),
+                });
+            }
+        }
+        Ok(Self {
+            nodes: vec![Position::default(); length + 1],
+            sink: length as u16,
+        })
+    }
+
+    /// Every internal position belongs to one pattern. Source.forward and
+    /// sink.backward can be reused: verification only ever walks *toward*
+    /// these endpoints. Return the next unused internal ID.
+    fn add(&mut self, pattern: &[u8], case_folding: CaseFolding, mut next: u16) -> u16 {
         let mut from = 0u16;
-        for &byte in pattern {
+        for (index, &byte) in pattern.iter().enumerate() {
             let class = case_folding.class(byte);
             let alt = class.alias;
-            let to = from + class.width() as u16;
+            let first_mid = next;
+            next += alt.len().saturating_sub(1) as u16;
+            let to = if index + 1 == pattern.len() {
+                self.sink
+            } else {
+                next += 1;
+                next - 1
+            };
             let mut forward = Step::literal(class.key, to);
             forward.other = class.other;
             let mut backward = Step {
@@ -116,31 +142,36 @@ impl ByteWalk {
             };
             if !alt.is_empty() {
                 forward.alternative = alt[0];
-                forward.via = from + 1;
+                forward.via = first_mid;
                 backward.alternative = alt[alt.len() - 1];
-                backward.via = to - 1;
+                backward.via = first_mid + (alt.len() - 2) as u16;
                 for (i, pair) in alt.windows(2).enumerate() {
-                    let mid = from + 1 + i as u16;
-                    nodes[usize::from(mid)] = Position {
-                        forward: Step::literal(pair[1], mid + 1),
-                        backward: Step::literal(pair[0], mid - 1),
+                    let mid = first_mid + i as u16;
+                    self.nodes[usize::from(mid)] = Position {
+                        forward: Step::literal(
+                            pair[1],
+                            if mid == backward.via { to } else { mid + 1 },
+                        ),
+                        backward: Step::literal(
+                            pair[0],
+                            if mid == first_mid { from } else { mid - 1 },
+                        ),
                     };
                 }
             }
-            nodes[usize::from(from)].forward = forward;
-            nodes[usize::from(to)].backward = backward;
+            self.nodes[usize::from(from)].forward = forward;
+            self.nodes[usize::from(to)].backward = backward;
             from = to;
         }
-        Ok(Self { nodes, sink })
+        next
     }
 
-    /// Shortest forward byte distance from each node to `sink`, capped at
-    /// `MAX_TOKEN_SIZE + 1`.
-    fn min_steps_to_sink(&self) -> Vec<u8> {
+    /// Updates shortest forward byte distance to `sink` for internal nodes in
+    /// `first..next` and for source node `0` (whose `forward` step must reflect
+    /// the current pattern).
+    fn compute_min_steps_to_sink(&self, first: u16, next: u16, dist: &mut [u8]) {
         let cap = (MAX_TOKEN_SIZE + 1) as u8;
-        let mut dist = vec![cap; self.nodes.len()];
-        dist[usize::from(self.sink)] = 0;
-        for u in (0..usize::from(self.sink)).rev() {
+        for u in (usize::from(first)..usize::from(next)).rev() {
             let step = self.nodes[u].forward;
             let mut best = dist[usize::from(step.next)].saturating_add(1);
             if step.alternative != 0 {
@@ -148,7 +179,22 @@ impl ByteWalk {
             }
             dist[u] = best.min(cap);
         }
-        dist
+        let step0 = self.nodes[0].forward;
+        let mut best0 = dist[usize::from(step0.next)].saturating_add(1);
+        if step0.alternative != 0 {
+            best0 = best0.min(dist[usize::from(step0.via)].saturating_add(1));
+        }
+        dist[0] = best0.min(cap);
+    }
+
+    #[inline]
+    pub(crate) fn forward_step(&self, node: u16) -> Step {
+        self.nodes[usize::from(node)].forward
+    }
+
+    #[inline]
+    pub(crate) fn backward_step(&self, node: u16) -> Step {
+        self.nodes[usize::from(node)].backward
     }
 
     #[inline]
@@ -209,6 +255,148 @@ impl ByteWalk {
     }
 }
 
+/// A raw-byte prefix trie over alternatives sharing a first-byte class.
+/// Walking each dictionary tail once through the trie avoids replaying
+/// surviving tails across every alternative in the group.
+struct StartTrie {
+    nodes: Vec<TrieNode>,
+}
+
+#[derive(Default)]
+struct TrieNode {
+    /// Outgoing `(byte, child_id)` edges, sorted by `byte`.
+    children: Vec<(u8, u32)>,
+    /// True iff a complete pattern in the prefix-free group ends here.
+    is_terminal: bool,
+    /// `ByteWalk` internal node IDs corresponding to this trie prefix.
+    walk_nodes: Vec<u16>,
+}
+
+impl StartTrie {
+    fn new() -> Self {
+        Self {
+            nodes: vec![TrieNode::default()],
+        }
+    }
+
+    #[inline]
+    fn child(&self, node: u32, byte: u8) -> Option<u32> {
+        let children = &self.nodes[node as usize].children;
+        if children.len() <= 8 {
+            children.iter().find(|&&(b, _)| b == byte).map(|&(_, c)| c)
+        } else {
+            children
+                .binary_search_by_key(&byte, |&(b, _)| b)
+                .ok()
+                .map(|idx| children[idx].1)
+        }
+    }
+
+    fn link(&mut self, parent: u32, byte: u8, child: u32) {
+        let children = &mut self.nodes[parent as usize].children;
+        match children.binary_search_by_key(&byte, |&(b, _)| b) {
+            Ok(_) => {}
+            Err(pos) => children.insert(pos, (byte, child)),
+        }
+    }
+
+    /// Inserts `pattern`'s byte transitions (whose `ByteWalk` internal nodes
+    /// begin at `first`) into the trie.
+    fn insert(&mut self, pattern: &[u8], case_folding: CaseFolding, mut next: u16) {
+        let mut cur = 0u32;
+        for (index, &byte) in pattern.iter().enumerate() {
+            let class = case_folding.class(byte);
+            let alt = class.alias;
+            let first_mid = next;
+            next += alt.len().saturating_sub(1) as u16;
+            let is_last = index + 1 == pattern.len();
+            let walk_to = if is_last {
+                0
+            } else {
+                next += 1;
+                next - 1
+            };
+
+            let target = if let Some(existing) = self.child(cur, class.key) {
+                existing
+            } else {
+                let id = self.nodes.len() as u32;
+                self.nodes.push(TrieNode::default());
+                self.link(cur, class.key, id);
+                if class.other != class.key {
+                    self.link(cur, class.other, id);
+                }
+                id
+            };
+
+            if !alt.is_empty() {
+                let mut prev = cur;
+                for (i, &b) in alt[..alt.len() - 1].iter().enumerate() {
+                    let mid_trie = if let Some(existing) = self.child(prev, b) {
+                        existing
+                    } else {
+                        let id = self.nodes.len() as u32;
+                        self.nodes.push(TrieNode::default());
+                        self.link(prev, b, id);
+                        id
+                    };
+                    self.nodes[mid_trie as usize]
+                        .walk_nodes
+                        .push(first_mid + i as u16);
+                    prev = mid_trie;
+                }
+                self.link(prev, alt[alt.len() - 1], target);
+            }
+
+            if is_last {
+                self.nodes[target as usize].is_terminal = true;
+            } else {
+                self.nodes[target as usize].walk_nodes.push(walk_to);
+            }
+            cur = target;
+        }
+    }
+}
+
+/// Deduplicates identical `TokenRange` slices stored in `ranges_pool` so
+/// alternatives sharing a suffix reuse the same pool slice.
+struct RangeInterner {
+    hasher: RandomState,
+    buckets: HashMap<u64, Vec<(u32, u32)>>,
+}
+
+impl RangeInterner {
+    fn new() -> Self {
+        Self {
+            hasher: RandomState::new(),
+            buckets: HashMap::new(),
+        }
+    }
+
+    fn intern(&mut self, pool: &mut Vec<TokenRange>, ranges: &[TokenRange]) -> (u32, u32) {
+        let mut h = self.hasher.build_hasher();
+        ranges.len().hash(&mut h);
+        for r in ranges {
+            r.begin.hash(&mut h);
+            r.last.hash(&mut h);
+        }
+        let hash = h.finish();
+        let entry = self.buckets.entry(hash).or_default();
+        for &(start, len) in entry.iter() {
+            if len as usize == ranges.len()
+                && &pool[start as usize..start as usize + len as usize] == ranges
+            {
+                return (start, len);
+            }
+        }
+        let start = pool.len() as u32;
+        let len = ranges.len() as u32;
+        pool.extend_from_slice(ranges);
+        entry.push((start, len));
+        (start, len)
+    }
+}
+
 /// Token edges for planning. Only the byte transitions survive preparation.
 pub(crate) struct BranchingGraph {
     pub(crate) walk: ByteWalk,
@@ -218,15 +406,17 @@ pub(crate) struct BranchingGraph {
 }
 
 impl BranchingGraph {
-    /// Builds an alignment DAG for a nonempty pattern.
+    /// Builds an alignment DAG for nonempty patterns with disjoint internal nodes.
     pub(super) fn new(
         dict: CompactDictionaryView<'_>,
-        pattern: &[u8],
+        patterns: &[&[u8]],
         case_folding: CaseFolding,
     ) -> Result<Self, ContainsError> {
-        let spelling = ByteWalk::new(pattern, case_folding)?;
+        let mut spelling = ByteWalk::new(patterns, case_folding)?;
+        // Every reachable position starts a token lookup. Reuse the first
+        // byte ranges already needed for dictionary validation.
         let mut initial = [None; 256];
-        for &byte in pattern {
+        for &byte in patterns.iter().copied().flatten() {
             if initial[usize::from(byte)].is_none() {
                 let range = prefix_range(dict, &[byte]);
                 if range.is_empty() || dict.token_len(range.begin) != 1 {
@@ -235,34 +425,102 @@ impl BranchingGraph {
                 initial[usize::from(byte)] = Some(range);
             }
         }
-        let min_steps_to_sink = spelling.min_steps_to_sink();
         let mut edges = Vec::new();
         let mut sets_pool = Vec::new();
         let mut ranges_pool = Vec::new();
+        let mut range_interner = RangeInterner::new();
         let mut reachable = vec![false; spelling.nodes.len()];
-        Self::collect_starts(&mut edges, &mut sets_pool, dict, &spelling, &mut reachable);
         reachable[0] = true;
+        let mut min_steps_to_sink = vec![(MAX_TOKEN_SIZE + 1) as u8; spelling.nodes.len()];
+        min_steps_to_sink[usize::from(spelling.sink)] = 0;
         let mut internal_set_budget = MAX_INTERNAL_SET_TOKENS;
-        for from in 0..spelling.sink {
-            if reachable[usize::from(from)] {
-                DfsCtx {
+        let mut first = 1u16;
+
+        // Alternatives are sorted by folded byte. Search the dictionary payload
+        // once per first-byte class through a prefix trie so each token tail is
+        // walked once regardless of how many alternatives share the first byte.
+        let same = |a, b| case_folding.class(a).key == case_folding.class(b).key;
+        for group in patterns.chunk_by(|a, b| same(a[0], b[0])) {
+            if group.len() == 1 {
+                let pattern = group[0];
+                let next = spelling.add(pattern, case_folding, first);
+                spelling.compute_min_steps_to_sink(first, next, &mut min_steps_to_sink);
+                Self::collect_starts_single(
+                    &mut edges,
+                    &mut sets_pool,
                     dict,
-                    initial: &mut initial,
-                    spelling: &spelling,
-                    min_steps_to_sink: &min_steps_to_sink,
-                    from,
-                    edges: &mut edges,
-                    sets_pool: &mut sets_pool,
-                    ranges_pool: &mut ranges_pool,
-                    reachable: &mut reachable,
-                    internal_set_budget: &mut internal_set_budget,
-                    internal: Vec::new(),
-                    sink_ranges: Vec::new(),
-                    steps: 0,
+                    &spelling,
+                    &mut reachable,
+                );
+                for from in std::iter::once(0).chain(first..next) {
+                    if reachable[usize::from(from)] {
+                        DfsCtx {
+                            dict,
+                            initial: &mut initial,
+                            spelling: &spelling,
+                            min_steps_to_sink: &min_steps_to_sink,
+                            from,
+                            edges: &mut edges,
+                            sets_pool: &mut sets_pool,
+                            ranges_pool: &mut ranges_pool,
+                            range_interner: &mut range_interner,
+                            reachable: &mut reachable,
+                            internal_set_budget: &mut internal_set_budget,
+                            internal: Vec::new(),
+                            sink_ranges: Vec::new(),
+                            steps: 0,
+                        }
+                        .run_from(from);
+                    }
                 }
-                .run_from(from);
+                first = next;
+                continue;
+            }
+
+            let mut trie = StartTrie::new();
+            let mut spans = Vec::with_capacity(group.len());
+            for &pattern in group {
+                let next = spelling.add(pattern, case_folding, first);
+                let step0 = spelling.nodes[0].forward;
+                trie.insert(pattern, case_folding, first);
+                spans.push((step0, first, next));
+                first = next;
+            }
+            Self::collect_starts_group(
+                &mut edges,
+                &mut sets_pool,
+                dict,
+                &spelling,
+                &trie,
+                &mut reachable,
+            );
+            for (step0, pat_first, pat_next) in spans {
+                spelling.nodes[0].forward = step0;
+                spelling.compute_min_steps_to_sink(pat_first, pat_next, &mut min_steps_to_sink);
+                for from in std::iter::once(0).chain(pat_first..pat_next) {
+                    if reachable[usize::from(from)] {
+                        DfsCtx {
+                            dict,
+                            initial: &mut initial,
+                            spelling: &spelling,
+                            min_steps_to_sink: &min_steps_to_sink,
+                            from,
+                            edges: &mut edges,
+                            sets_pool: &mut sets_pool,
+                            ranges_pool: &mut ranges_pool,
+                            range_interner: &mut range_interner,
+                            reachable: &mut reachable,
+                            internal_set_budget: &mut internal_set_budget,
+                            internal: Vec::new(),
+                            sink_ranges: Vec::new(),
+                            steps: 0,
+                        }
+                        .run_from(from);
+                    }
+                }
             }
         }
+        debug_assert_eq!(first, spelling.sink);
         Ok(Self {
             edges,
             sets_pool,
@@ -295,9 +553,9 @@ impl BranchingGraph {
         })
     }
 
-    /// Matches beginning inside dictionary tokens either finish in that token
-    /// or leave a partial match at its end, possibly partway through UTF-8.
-    fn collect_starts(
+    /// Single-pattern start scan: avoids trie construction when a first-byte
+    /// group has one alternative.
+    fn collect_starts_single(
         edges: &mut Vec<OwnedEdge>,
         sets_pool: &mut Vec<Token>,
         dict: CompactDictionaryView<'_>,
@@ -341,24 +599,100 @@ impl BranchingGraph {
         });
         for (to, tokens) in overlaps {
             reachable[usize::from(to)] = true;
-            Self::add_start(edges, sets_pool, to, tokens);
+            let kind = match tokens {
+                Some(tokens) => push_set(sets_pool, &tokens),
+                None => OwnedEdgeKind::UnenumeratedSet,
+            };
+            edges.push(OwnedEdge { from: 0, to, kind });
         }
         if !contained.is_empty() {
-            Self::add_start(edges, sets_pool, spelling.sink, Some(contained));
+            edges.push(OwnedEdge {
+                from: 0,
+                to: spelling.sink,
+                kind: push_set(sets_pool, &contained),
+            });
         }
     }
 
-    fn add_start(
+    /// Multi-pattern start scan: walks each matching dictionary tail once
+    /// through the group's prefix trie and shares overlap sets across
+    /// alternatives that share that prefix.
+    fn collect_starts_group(
         edges: &mut Vec<OwnedEdge>,
         sets_pool: &mut Vec<Token>,
-        to: u16,
-        tokens: Option<Vec<Token>>,
+        dict: CompactDictionaryView<'_>,
+        spelling: &ByteWalk,
+        trie: &StartTrie,
+        reachable: &mut [bool],
     ) {
-        let kind = match tokens {
-            Some(tokens) => push_set(sets_pool, &tokens),
-            None => OwnedEdgeKind::UnenumeratedSet,
-        };
-        edges.push(OwnedEdge { from: 0, to, kind });
+        enum OverlapBucket {
+            Empty,
+            Tokens(Vec<Token>),
+            Unenumerated,
+        }
+        let mut overlaps: Vec<OverlapBucket> = (0..trie.nodes.len())
+            .map(|_| OverlapBucket::Empty)
+            .collect();
+        let mut touched = Vec::new();
+        let mut contained = Vec::new();
+
+        spelling.for_each_start(dict, |token, tail| {
+            let mut u = 0u32;
+            for &byte in tail {
+                let Some(next) = trie.child(u, byte) else {
+                    return;
+                };
+                u = next;
+                if trie.nodes[u as usize].is_terminal {
+                    if contained.last() != Some(&token) {
+                        contained.push(token);
+                    }
+                    return;
+                }
+            }
+            let limit = if tail.len() == 1 {
+                MAX_SINGLE_BYTE_TOKENS
+            } else {
+                MAX_ENUMERATED_TOKENS
+            };
+            match &mut overlaps[u as usize] {
+                bucket @ OverlapBucket::Empty => {
+                    *bucket = OverlapBucket::Tokens(vec![token]);
+                    touched.push(u);
+                }
+                bucket @ OverlapBucket::Tokens(_) => {
+                    if let OverlapBucket::Tokens(list) = bucket
+                        && list.last() != Some(&token)
+                    {
+                        if list.len() < limit {
+                            list.push(token);
+                        } else {
+                            *bucket = OverlapBucket::Unenumerated;
+                        }
+                    }
+                }
+                OverlapBucket::Unenumerated => {}
+            }
+        });
+
+        for u in touched {
+            let kind = match std::mem::replace(&mut overlaps[u as usize], OverlapBucket::Empty) {
+                OverlapBucket::Tokens(tokens) => push_set(sets_pool, &tokens),
+                OverlapBucket::Unenumerated => OwnedEdgeKind::UnenumeratedSet,
+                OverlapBucket::Empty => continue,
+            };
+            for &to in &trie.nodes[u as usize].walk_nodes {
+                reachable[usize::from(to)] = true;
+                edges.push(OwnedEdge { from: 0, to, kind });
+            }
+        }
+        if !contained.is_empty() {
+            edges.push(OwnedEdge {
+                from: 0,
+                to: spelling.sink,
+                kind: push_set(sets_pool, &contained),
+            });
+        }
     }
 }
 
@@ -380,6 +714,7 @@ struct DfsCtx<'a, 'd> {
     edges: &'a mut Vec<OwnedEdge>,
     sets_pool: &'a mut Vec<Token>,
     ranges_pool: &'a mut Vec<TokenRange>,
+    range_interner: &'a mut RangeInterner,
     reachable: &'a mut [bool],
     internal_set_budget: &'a mut usize,
     internal: Vec<(u16, Option<Vec<Token>>)>,
@@ -437,9 +772,9 @@ impl DfsCtx<'_, '_> {
             let kind = if self.sink_ranges.len() == 1 {
                 OwnedEdgeKind::Range(self.sink_ranges[0])
             } else {
-                let start = self.ranges_pool.len() as u32;
-                let len = self.sink_ranges.len() as u32;
-                self.ranges_pool.extend_from_slice(&self.sink_ranges);
+                let (start, len) = self
+                    .range_interner
+                    .intern(self.ranges_pool, &self.sink_ranges);
                 OwnedEdgeKind::Ranges(start, len)
             };
             self.edges.push(OwnedEdge {

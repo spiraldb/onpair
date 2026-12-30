@@ -65,9 +65,22 @@ pub(super) fn select(
     let evaluate = |cut: &[u32]| {
         let cover = ProbeCover::from_edge_cut(cut.iter().map(|&at| edges[at as usize]));
         let hits = cover.frequency(frequencies);
-        let (matcher, cost) = match model {
+        let (matcher, base_cost) = match model {
             Some(model) => model.cheapest(&cover, hits, codes),
             None => (MatcherKind::Table, 0.0),
+        };
+        let cost = match model {
+            Some(model) if codes > 0 => {
+                // Penalize shared-probe fanout where multiple cut edges map to
+                // the same hit tokens.
+                let total_edge_hits: u64 = cut
+                    .iter()
+                    .map(|&at| u64::from(edge_hits[at as usize]))
+                    .sum();
+                let extra = total_edge_hits.saturating_sub(u64::from(hits));
+                base_cost + (extra as f64) * (model.hit * 0.05)
+            }
+            _ => base_cost,
         };
         (
             Plan {

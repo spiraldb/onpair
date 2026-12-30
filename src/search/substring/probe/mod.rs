@@ -65,7 +65,9 @@ mod verify;
 
 pub use cover::ProbeCover;
 
+use std::collections::HashSet;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use alignment::Graph;
@@ -97,8 +99,9 @@ use crate::search::substring::ContainsError;
 ///
 /// # Performance
 ///
-/// Preparation reads the whole dictionary once, so reuse a prepared scan across
-/// chunks. A scan makes one pass over the codes to find the hits, then verifies
+/// Preparation scans the whole dictionary once (or once per distinct first-byte
+/// class for multi-pattern queries), so reuse a prepared scan across chunks. A
+/// scan makes one pass over the codes to find the hits, then verifies
 /// each hit. The second part grows with the hit density, the fraction of codes
 /// that are hits, which [`expected_hits`](Self::expected_hits) estimates before
 /// scanning. Verifying a hit costs roughly as much as matching a hundred codes, so
@@ -137,11 +140,13 @@ pub struct ContainsScan<'d> {
     query: Query,
 }
 
-/// What a scan does for its pattern.
+/// What a scan does for its pattern(s).
 #[derive(Clone)]
 enum Query {
     /// The empty pattern, which every row contains.
     Everything,
+    /// Empty pattern list, which no row matches.
+    Nothing,
     /// Search for the cover's codes and verify each hit. Clones share it.
     Scan(Arc<Prepared>),
 }
@@ -290,8 +295,88 @@ impl<'d> ContainsScan<'d> {
             });
         }
         let graph = Graph::new(dict, pattern, case_folding)?;
-        let sample_len = (4 * codes.len().isqrt()).min(codes.len());
-        let frequencies = TokenFrequencyIndex::sample_any(codes, dict.num_tokens(), sample_len);
+        let frequencies = sample_frequencies(codes, dict);
+        Ok(Self::from_graph(graph, dict, frequencies.as_view()))
+    }
+
+    /// Prepares a single scan that matches every row containing **any** pattern
+    /// in `patterns` under `case_folding`.
+    ///
+    /// All patterns share one alignment DAG, one [`ProbeCover`], and one scan
+    /// of the codes. A pattern that starts with another pattern under
+    /// `case_folding` adds no matches and is dropped. An empty iterator matches
+    /// no rows. An iterator containing an empty pattern matches every row.
+    ///
+    /// # Errors
+    /// Returns [`ContainsError::FrequencyIndexMismatch`] if `frequencies` does
+    /// not match `dict`, [`ContainsError::NonAsciiPattern`] if any input pattern
+    /// is non-ASCII when `case_folding` is not [`CaseFolding::Exact`],
+    /// [`ContainsError::PatternTooLong`] if any input pattern's expanded width
+    /// exceeds [`Self::MAX_PATTERN_LEN`] or if the surviving alternatives'
+    /// combined graph exceeds [`Self::MAX_PATTERN_LEN`] positions excluding the
+    /// shared source, and [`ContainsError::MissingByteToken`] if the dictionary
+    /// cannot encode a pattern position.
+    ///
+    /// # Precondition
+    /// As [`new`](Self::new).
+    pub fn new_any<'p>(
+        patterns: impl IntoIterator<Item = &'p [u8]>,
+        case_folding: CaseFolding,
+        dict: CompactDictionaryView<'d>,
+        frequencies: TokenFrequencyIndexView<'_>,
+    ) -> Result<Self, ContainsError> {
+        check_frequencies(dict, frequencies)?;
+        let patterns = match prepare_any_patterns(patterns, case_folding)? {
+            PreparedPatterns::Nothing => {
+                return Ok(Self {
+                    dict,
+                    query: Query::Nothing,
+                });
+            }
+            PreparedPatterns::Everything => {
+                return Ok(Self {
+                    dict,
+                    query: Query::Everything,
+                });
+            }
+            PreparedPatterns::Patterns(patterns) => patterns,
+        };
+        let graph = Graph::new_any(dict, patterns, case_folding)?;
+        Ok(Self::from_graph(graph, dict, frequencies))
+    }
+
+    /// Prepares a multi-pattern scan as [`new_any`](Self::new_any) does,
+    /// sampling token frequencies from `codes`.
+    ///
+    /// # Errors
+    /// As [`new_any`](Self::new_any), except
+    /// [`ContainsError::FrequencyIndexMismatch`].
+    ///
+    /// # Precondition
+    /// As [`new`](Self::new).
+    pub fn new_any_sampled<'p>(
+        patterns: impl IntoIterator<Item = &'p [u8]>,
+        case_folding: CaseFolding,
+        dict: CompactDictionaryView<'d>,
+        codes: &[Token],
+    ) -> Result<Self, ContainsError> {
+        let patterns = match prepare_any_patterns(patterns, case_folding)? {
+            PreparedPatterns::Nothing => {
+                return Ok(Self {
+                    dict,
+                    query: Query::Nothing,
+                });
+            }
+            PreparedPatterns::Everything => {
+                return Ok(Self {
+                    dict,
+                    query: Query::Everything,
+                });
+            }
+            PreparedPatterns::Patterns(patterns) => patterns,
+        };
+        let graph = Graph::new_any(dict, patterns, case_folding)?;
+        let frequencies = sample_frequencies(codes, dict);
         Ok(Self::from_graph(graph, dict, frequencies.as_view()))
     }
 
@@ -322,10 +407,13 @@ impl<'d> ContainsScan<'d> {
         if first > last || last > codes.len() {
             panic_malformed(InvalidColumn::BadRowOffsets);
         }
-        let Query::Scan(prepared) = &self.query else {
-            // Every row contains the empty pattern, even a row without codes.
-            out.extend(0..row_offsets.len() - 1);
-            return;
+        let prepared = match &self.query {
+            Query::Nothing => return,
+            Query::Everything => {
+                out.extend(0..row_offsets.len() - 1);
+                return;
+            }
+            Query::Scan(prepared) => prepared,
         };
         // Without codes, no row can contain the pattern.
         if first == last {
@@ -345,10 +433,10 @@ impl<'d> ContainsScan<'d> {
     }
 
     /// The tokens this scan searches for, never empty, or `None` for the empty
-    /// pattern, which needs no search.
+    /// pattern or empty pattern set, which need no search.
     pub fn probe_cover(&self) -> Option<&ProbeCover> {
         match &self.query {
-            Query::Everything => None,
+            Query::Everything | Query::Nothing => None,
             Query::Scan(prepared) => Some(&prepared.probe_cover),
         }
     }
@@ -402,6 +490,104 @@ fn validate_single_pattern(pattern: &[u8], case_folding: CaseFolding) -> Result<
         });
     }
     Ok(())
+}
+
+enum PreparedPatterns<'p> {
+    Nothing,
+    Everything,
+    Patterns(Vec<&'p [u8]>),
+}
+
+/// Pattern reference compared and hashed by folded bytes for streaming
+/// deduplication in [`prepare_any_patterns`].
+#[derive(Clone, Copy)]
+struct FoldedRef<'p> {
+    bytes: &'p [u8],
+    folding: CaseFolding,
+}
+
+impl PartialEq for FoldedRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes.len() == other.bytes.len()
+            && self
+                .bytes
+                .iter()
+                .zip(other.bytes)
+                .all(|(&a, &b)| self.folding.class(a).key == self.folding.class(b).key)
+    }
+}
+
+impl Eq for FoldedRef<'_> {}
+
+impl Hash for FoldedRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.bytes.len().hash(state);
+        for &b in self.bytes {
+            self.folding.class(b).key.hash(state);
+        }
+    }
+}
+
+/// Validates and incrementally deduplicates an arbitrary iterator of patterns
+/// without trusting `size_hint` or retaining redundant entries after an empty
+/// pattern is seen.
+fn prepare_any_patterns<'p>(
+    patterns: impl IntoIterator<Item = &'p [u8]>,
+    case_folding: CaseFolding,
+) -> Result<PreparedPatterns<'p>, ContainsError> {
+    let mut seen_any = false;
+    let mut has_empty = false;
+    let mut seen: HashSet<FoldedRef<'p>> = HashSet::new();
+    let mut unique: Vec<&'p [u8]> = Vec::new();
+    let key = |&byte: &u8| case_folding.class(byte).key;
+
+    for pat in patterns {
+        seen_any = true;
+        validate_single_pattern(pat, case_folding)?;
+        if pat.is_empty() {
+            has_empty = true;
+            unique.clear();
+            seen.clear();
+            continue;
+        }
+        if has_empty {
+            continue;
+        }
+        if seen.insert(FoldedRef {
+            bytes: pat,
+            folding: case_folding,
+        }) {
+            unique.push(pat);
+            if unique.len() >= 2 * ContainsScan::MAX_PATTERN_LEN {
+                unique.sort_unstable_by(|a, b| a.iter().map(key).cmp(b.iter().map(key)));
+                unique.dedup_by(|p, prefix| {
+                    p.get(..prefix.len())
+                        .is_some_and(|start| start.iter().map(key).eq(prefix.iter().map(key)))
+                });
+                seen.clear();
+                for &p in &unique {
+                    seen.insert(FoldedRef {
+                        bytes: p,
+                        folding: case_folding,
+                    });
+                }
+            }
+        }
+    }
+
+    if !seen_any {
+        Ok(PreparedPatterns::Nothing)
+    } else if has_empty {
+        Ok(PreparedPatterns::Everything)
+    } else {
+        Ok(PreparedPatterns::Patterns(unique))
+    }
+}
+
+/// Samples token frequencies from `codes` for planning a [`ContainsScan`].
+fn sample_frequencies(codes: &[Token], dict: CompactDictionaryView<'_>) -> TokenFrequencyIndex {
+    let sample_len = (4 * codes.len().isqrt()).min(codes.len());
+    TokenFrequencyIndex::sample_any(codes, dict.num_tokens(), sample_len)
 }
 
 /// Rejects a frequency index that counts a different number of tokens than `dict`

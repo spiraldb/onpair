@@ -796,11 +796,18 @@ fn longer_token_does_not_hide_a_shorter_greedy_match() {
     let dict = crate::test_corpus::complete_dictionary(&[b"a1x"]);
     let view = dict.as_view();
     let codes = tokenize(b"a1", view);
-    for mode in [CaseFolding::UnicodeSimple, CaseFolding::UnicodeSimpleLower] {
-        let scan = ContainsScan::new_sampled_with_case_folding(b"A1", mode, view, &codes).unwrap();
-        let mut rows = Vec::new();
-        scan.scan(&codes, &[0u32, 2], &mut rows);
-        assert_eq!(rows, [0], "{mode:?}");
+    for mode in [
+        CaseFolding::Exact,
+        CaseFolding::UnicodeSimple,
+        CaseFolding::UnicodeSimpleLower,
+    ] {
+        for patterns in [&[b"a1".as_slice()][..], &[b"a1".as_slice(), b"q"]] {
+            let scan = ContainsScan::new_any_sampled(patterns.iter().copied(), mode, view, &codes)
+                .unwrap();
+            let mut rows = Vec::new();
+            scan.scan(&codes, &[0u32, 2], &mut rows);
+            assert_eq!(rows, [0], "{mode:?}");
+        }
     }
 }
 
@@ -1015,4 +1022,367 @@ fn dense_case_variant_dictionary_stays_bounded_and_exact() {
     let mut got = Vec::new();
     scan.scan(&codes, &offsets, &mut got);
     assert_eq!(got, [0]);
+}
+
+#[test]
+fn multi_pattern_scan_matches_oracle() {
+    use crate::search::CaseFolding;
+
+    let rows: Vec<&[u8]> = vec![
+        b"all systems nominal",
+        b"upstream TIMEOUT awaiting headers",
+        b"Retry budget depleted on node 7",
+        b"unexpected ERROR code 503",
+        "rollbac\u{212A} triggered".as_bytes(),
+        "my \u{017F}tatus ok".as_bytes(),
+        "dotted \u{0130}ndex ok".as_bytes(),
+        b"eRrOr mixed case",
+        b"",
+    ];
+    let column = compress_rows(&rows);
+    let view = column.view();
+    let freqs = TokenFrequencyIndex::build(view.codes, view.dict.num_tokens()).unwrap();
+
+    let sets: &[&[&[u8]]] = &[
+        &[],
+        &[b""],
+        &[b"error", b""],
+        &[b"error", b"timeout", b"retry"],
+        &[b"rollback", b"status", b"index", b"timeout", b"error"],
+        &[b"err", b"error"],
+        &[b"absent1", b"absent2"],
+    ];
+
+    for &patterns in sets {
+        for folding in [
+            CaseFolding::Exact,
+            CaseFolding::UnicodeSimple,
+            CaseFolding::UnicodeSimpleLower,
+        ] {
+            let expected: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| {
+                    patterns
+                        .iter()
+                        .any(|&p| unicode_folded_contains(row, p, folding))
+                        .then_some(i)
+                })
+                .collect();
+
+            let scan = ContainsScan::new_any(
+                patterns.iter().copied(),
+                folding,
+                view.dict,
+                freqs.as_view(),
+            )
+            .unwrap();
+            let mut got = Vec::new();
+            scan.scan(view.codes, view.row_offsets, &mut got);
+            assert_eq!(got, expected, "{folding:?} {patterns:?}");
+        }
+    }
+}
+
+#[test]
+fn multi_pattern_matches_oracle_on_random_dictionaries() {
+    use crate::search::CaseFolding;
+    use crate::test_corpus::complete_dictionary;
+
+    let mut rng = StdRng::seed_from_u64(0x5EED_CAFE);
+    let alphabet = [
+        "k", "K", "s", "S", "i", "I", "a", "A", "!", "\0", "ſ", "K", "İ", "š", "™",
+    ];
+    let rows: Vec<Vec<u8>> = (0..120)
+        .map(|_| {
+            (0..rng.random_range(0..30))
+                .map(|_| alphabet[rng.random_range(0..alphabet.len())])
+                .collect::<String>()
+                .into_bytes()
+        })
+        .collect();
+    for _ in 0..16 {
+        let mut extra = Vec::new();
+        for row in rows.iter().filter(|r| r.len() >= 2) {
+            let start = rng.random_range(0..row.len() - 1);
+            let len = rng.random_range(2..=(row.len() - start).min(MAX_TOKEN_SIZE));
+            extra.push(&row[start..start + len]);
+        }
+        let dict = complete_dictionary(&extra);
+        let view = dict.as_view();
+        let mut codes = Vec::new();
+        let mut offsets = vec![0u32];
+        for row in &rows {
+            codes.extend(tokenize(row, view));
+            offsets.push(codes.len() as u32);
+        }
+        let patterns: &[&[u8]] = &[b"kSi", b"ksI!", b"KS!", b"ksi", b"Si!", b"skk", b"!\0K"];
+        for mode in [
+            CaseFolding::Exact,
+            CaseFolding::UnicodeSimple,
+            CaseFolding::UnicodeSimpleLower,
+        ] {
+            let expected: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| {
+                    patterns
+                        .iter()
+                        .any(|pat| unicode_folded_contains(row, pat, mode))
+                        .then_some(i)
+                })
+                .collect();
+            for sample in [codes.as_slice(), &[]] {
+                let scan =
+                    ContainsScan::new_any_sampled(patterns.iter().copied(), mode, view, sample)
+                        .unwrap();
+                let mut got = Vec::new();
+                scan.scan(&codes, &offsets, &mut got);
+                assert_eq!(got, expected, "{mode:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_pattern_validates_before_shortcutting() {
+    use crate::search::CaseFolding;
+    let col = compress_rows(&[b"hello"]);
+    let view = col.view();
+    let over_expanded = vec![b'k'; 21_846]; // 21_846 * 3 = 65_538 > 65_535
+    for mode in [CaseFolding::UnicodeSimple, CaseFolding::UnicodeSimpleLower] {
+        for patterns in [
+            [b"".as_slice(), "café".as_bytes()],
+            [b"c".as_slice(), "café".as_bytes()],
+        ] {
+            assert_eq!(
+                ContainsScan::new_any_sampled(patterns, mode, view.dict, view.codes).unwrap_err(),
+                ContainsError::NonAsciiPattern
+            );
+        }
+        for patterns in [
+            [b"".as_slice(), over_expanded.as_slice()],
+            [b"k".as_slice(), over_expanded.as_slice()],
+        ] {
+            assert_eq!(
+                ContainsScan::new_any_sampled(patterns, mode, view.dict, view.codes).unwrap_err(),
+                ContainsError::PatternTooLong {
+                    length: 65_538,
+                    max: ContainsScan::MAX_PATTERN_LEN,
+                }
+            );
+        }
+    }
+}
+
+/// Regression test: many alternatives sharing a huge `0xff` prefix range must
+/// intern the range in `HitVerifier` rather than expanding `patterns * range`
+/// token-edge pairs.
+#[test]
+fn multi_pattern_shared_large_range_stays_compact_and_exact() {
+    use crate::search::CaseFolding;
+
+    let mut extra_storage: Vec<[u8; 3]> = Vec::with_capacity(8192);
+    for i in 0u16..8192 {
+        extra_storage.push([0xff, 0x80 | ((i >> 7) as u8), 0x80 | ((i & 0x7f) as u8)]);
+    }
+    let extra: Vec<&[u8]> = extra_storage.iter().map(|t| t.as_slice()).collect();
+    let dict = crate::test_corpus::complete_dictionary(&extra);
+    let view = dict.as_view();
+
+    let mut pat_storage: Vec<[u8; 3]> = Vec::with_capacity(2048);
+    for x in 0u8..32 {
+        for y in 0u8..64 {
+            pat_storage.push([x, y, 0xff]);
+        }
+    }
+    // Prefix bytes frequent, 0xff range zero frequency -> cut lands on 0xff range.
+    let sample: Vec<Token> = (0u8..64).map(u16::from).collect::<Vec<_>>().repeat(10);
+    let freqs = TokenFrequencyIndex::build(&sample, view.num_tokens()).unwrap();
+
+    let scan = ContainsScan::new_any(
+        pat_storage.iter().map(|p| p.as_slice()),
+        CaseFolding::Exact,
+        view,
+        freqs.as_view(),
+    )
+    .unwrap();
+
+    let hit_row = [17u8, 42, 0xff, 0x81, 0x82];
+    let miss_row = [100u8, 100, 0xff, 0x81, 0x82];
+    let mut codes = Vec::new();
+    let mut offsets = vec![0u32];
+    for row in [&hit_row[..], &miss_row[..]] {
+        codes.extend(tokenize(row, view));
+        offsets.push(codes.len() as u32);
+    }
+    let mut got = Vec::new();
+    scan.scan(&codes, &offsets, &mut got);
+    assert_eq!(got, [0]);
+}
+
+/// Regression test: many alternatives sharing a frequent first byte against a
+/// dictionary of tokens ending in repeated copies of that byte must use the
+/// start trie and neighbor-byte dispatch without quadratic blowup.
+#[test]
+fn multi_pattern_shared_first_byte_and_dense_nonmatching_row_stays_fast() {
+    use crate::search::CaseFolding;
+
+    let mut extra_storage: Vec<[u8; 16]> = Vec::with_capacity(2048);
+    for i in 0u16..2048 {
+        let mut tok = [b'a'; 16];
+        tok[0] = b'0' + (i % 10) as u8;
+        tok[1] = b'b' + ((i / 10) % 25) as u8;
+        tok[2] = b'b' + ((i / 250) % 25) as u8;
+        extra_storage.push(tok);
+    }
+    let extra: Vec<&[u8]> = extra_storage.iter().map(|t| t.as_slice()).collect();
+    let dict = crate::test_corpus::complete_dictionary(&extra);
+    let view = dict.as_view();
+
+    let mut pat_storage: Vec<[u8; 3]> = Vec::with_capacity(2500);
+    for x in b'b'..=b'z' {
+        for y in b'b'..=b'z' {
+            pat_storage.push([b'a', x, y]);
+        }
+    }
+    // Empty sample selects earliest cut on shared `a`.
+    let scan = ContainsScan::new_any_sampled(
+        pat_storage.iter().map(|p| p.as_slice()),
+        CaseFolding::Exact,
+        view,
+        &[],
+    )
+    .unwrap();
+
+    let miss_row = vec![b'a'; 4096];
+    let hit_row = b"aaaaabzaaaa".to_vec();
+    let mut codes = Vec::new();
+    let mut offsets = vec![0u32];
+    for row in [&miss_row, &hit_row] {
+        codes.extend(tokenize(row, view));
+        offsets.push(codes.len() as u32);
+    }
+    let mut got = Vec::new();
+    scan.scan(&codes, &offsets, &mut got);
+    assert_eq!(got, [1]);
+}
+
+/// Streaming deduplication avoids allocating for huge duplicate iterators or
+/// bogus size hints.
+#[test]
+fn multi_pattern_streams_duplicates_and_ignores_size_hint() {
+    use crate::search::CaseFolding;
+
+    struct BogusHintIter {
+        rem: usize,
+    }
+    impl Iterator for BogusHintIter {
+        type Item = &'static [u8];
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.rem == 0 {
+                None
+            } else {
+                self.rem -= 1;
+                Some(b"abc")
+            }
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (usize::MAX, Some(usize::MAX))
+        }
+    }
+
+    let col = compress_rows(&[b"zzabczz", b"nope"]);
+    let view = col.view();
+    let scan = ContainsScan::new_any_sampled(
+        BogusHintIter { rem: 100_000 },
+        CaseFolding::UnicodeSimple,
+        view.dict,
+        view.codes,
+    )
+    .unwrap();
+    let mut got = Vec::new();
+    scan.scan(view.codes, view.row_offsets, &mut got);
+    assert_eq!(got, [0]);
+}
+
+#[test]
+fn multi_pattern_edge_cases_all_bytes_suffixes_limits_and_token_max() {
+    use crate::search::CaseFolding;
+    use crate::test_corpus::complete_dictionary;
+
+    // All 256 one-byte alternatives match every non-empty row.
+    let single_bytes: Vec<[u8; 1]> = (0u8..=255).map(|b| [b]).collect();
+    let col = compress_rows(&[b"", b"\x00", b"\xff", b"hello"]);
+    let view = col.view();
+    let scan = ContainsScan::new_any_sampled(
+        single_bytes.iter().map(|b| b.as_slice()),
+        CaseFolding::Exact,
+        view.dict,
+        view.codes,
+    )
+    .unwrap();
+    let mut got = Vec::new();
+    scan.scan(view.codes, view.row_offsets, &mut got);
+    assert_eq!(got, [1, 2, 3]);
+
+    // Combined graph limit applies after case-folded deduplication.
+    let p_lower = vec![b'b'; 40_000];
+    let p_upper = vec![b'B'; 40_000];
+    assert!(
+        ContainsScan::new_any_sampled(
+            [p_lower.as_slice(), p_upper.as_slice()],
+            CaseFolding::UnicodeSimple,
+            view.dict,
+            view.codes,
+        )
+        .is_ok()
+    );
+    let p_other = vec![b'c'; 30_000];
+    assert_eq!(
+        ContainsScan::new_any_sampled(
+            [p_lower.as_slice(), p_other.as_slice()],
+            CaseFolding::UnicodeSimple,
+            view.dict,
+            view.codes,
+        )
+        .unwrap_err(),
+        ContainsError::PatternTooLong {
+            length: 69_999,
+            max: ContainsScan::MAX_PATTERN_LEN,
+        }
+    );
+
+    // Large common suffixes + Token::MAX in multi-pattern mode.
+    let mut extra_bufs: Vec<Vec<u8>> = Vec::new();
+    for i in 0u16..(u16::MAX as usize - 255) as u16 {
+        extra_bufs.push(vec![0xff, (i >> 8) as u8, (i & 0xff) as u8]);
+    }
+    let extra: Vec<&[u8]> = extra_bufs.iter().map(Vec::as_slice).collect();
+    let full_dict = complete_dictionary(&extra);
+    let full_view = full_dict.as_view();
+    assert_eq!(full_view.num_tokens(), usize::from(Token::MAX) + 1);
+    let last_token_bytes = full_view.token(Token::MAX).to_vec();
+    let suffix = b"common_suffix_tail";
+    let mut p1 = vec![b'1'];
+    p1.extend_from_slice(suffix);
+    let mut p2 = vec![b'2'];
+    p2.extend_from_slice(suffix);
+    let rows: [&[u8]; 3] = [&last_token_bytes, &p1, b"no match"];
+    let mut codes = Vec::new();
+    let mut offsets = vec![0u32];
+    for row in rows {
+        codes.extend(tokenize(row, full_view));
+        offsets.push(codes.len() as u32);
+    }
+    let scan = ContainsScan::new_any_sampled(
+        [last_token_bytes.as_slice(), p1.as_slice(), p2.as_slice()],
+        CaseFolding::Exact,
+        full_view,
+        &codes,
+    )
+    .unwrap();
+    got.clear();
+    scan.scan(&codes, &offsets, &mut got);
+    assert_eq!(got, [0, 1]);
 }

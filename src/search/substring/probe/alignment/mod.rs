@@ -32,9 +32,31 @@ impl<'a> Graph<'a> {
             Ok(Self::Exact(AlignmentGraph::new(dict, pattern)?, pattern))
         } else {
             Ok(Self::Branching(BranchingGraph::new(
-                dict, pattern, folding,
+                dict,
+                &[pattern],
+                folding,
             )?))
         }
+    }
+
+    /// Sort by folded bytes so a prefix precedes all the alternatives it covers.
+    pub(super) fn new_any(
+        dict: CompactDictionaryView<'_>,
+        mut patterns: Vec<&'a [u8]>,
+        folding: CaseFolding,
+    ) -> Result<Self, ContainsError> {
+        let key = |&byte: &u8| folding.class(byte).key;
+        patterns.sort_unstable_by(|a, b| a.iter().map(key).cmp(b.iter().map(key)));
+        patterns.dedup_by(|pat, prefix| {
+            pat.get(..prefix.len())
+                .is_some_and(|start| start.iter().map(key).eq(prefix.iter().map(key)))
+        });
+        if let [pattern] = patterns.as_slice() {
+            return Self::new(dict, pattern, folding);
+        }
+        Ok(Self::Branching(BranchingGraph::new(
+            dict, &patterns, folding,
+        )?))
     }
 
     pub(super) fn sink(&self) -> u16 {
