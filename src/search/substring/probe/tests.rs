@@ -1025,7 +1025,7 @@ fn dense_case_variant_dictionary_stays_bounded_and_exact() {
 }
 
 #[test]
-fn multi_pattern_scan_matches_oracle() {
+fn multi_pattern_scan_and_scan_if_match_oracle() {
     use crate::search::CaseFolding;
 
     let rows: Vec<&[u8]> = vec![
@@ -1080,6 +1080,18 @@ fn multi_pattern_scan_matches_oracle() {
             let mut got = Vec::new();
             scan.scan(view.codes, view.row_offsets, &mut got);
             assert_eq!(got, expected, "{folding:?} {patterns:?}");
+
+            // `scan_if` skips excluded rows cleanly.
+            let mut odd_only = Vec::new();
+            scan.scan_if(
+                view.codes,
+                view.row_offsets,
+                |row| row % 2 == 1,
+                &mut odd_only,
+            );
+            let expected_odd: Vec<usize> =
+                expected.iter().copied().filter(|&r| r % 2 == 1).collect();
+            assert_eq!(odd_only, expected_odd, "scan_if {folding:?} {patterns:?}");
         }
     }
 }
@@ -1142,6 +1154,36 @@ fn multi_pattern_matches_oracle_on_random_dictionaries() {
             }
         }
     }
+}
+
+#[test]
+fn scan_if_consults_each_candidate_row_once_across_blocks() {
+    use crate::search::CaseFolding;
+    let dict = crate::test_corpus::complete_dictionary(&[]);
+    let view = dict.as_view();
+    let mut codes = tokenize(&vec![b'a'; 9000], view);
+    codes.extend(tokenize(b"baab", view));
+    // The frequency sample makes 'a' the probe. Its first 8,999 hits fail.
+    let scan = ContainsScan::new_sampled_with_case_folding(
+        b"ab",
+        CaseFolding::UnicodeSimple,
+        view,
+        &tokenize(b"b", view),
+    )
+    .unwrap();
+    let mut calls = Vec::new();
+    let mut got = Vec::new();
+    scan.scan_if(
+        &codes,
+        &[0u32, 9001, 9004],
+        |i| {
+            calls.push(i);
+            i == 0
+        },
+        &mut got,
+    );
+    assert_eq!(got, [0]);
+    assert_eq!(calls, [0, 1]);
 }
 
 #[test]
@@ -1385,4 +1427,149 @@ fn multi_pattern_edge_cases_all_bytes_suffixes_limits_and_token_max() {
     got.clear();
     scan.scan(&codes, &offsets, &mut got);
     assert_eq!(got, [0, 1]);
+}
+
+#[test]
+fn scan_if_rejects_multi_block_row_with_slices_empty_rows_and_u64_offsets() {
+    use crate::search::CaseFolding;
+
+    let dict = crate::test_corpus::complete_dictionary(&[]);
+    let view = dict.as_view();
+    // Prefix row skipped via nonzero sliced offsets, then:
+    // row 0: >2 complete 4096-code blocks of `a` ending in `b` (rejected by predicate)
+    // row 1: empty row
+    // row 2: no candidate hits ("ccc")
+    // row 3: empty row
+    // row 4: matching row ("ab") accepted by predicate
+    let mut codes = tokenize(b"ab_prefix", view);
+    let prefix_len = codes.len() as u64;
+    let mut offsets: Vec<u64> = vec![0, prefix_len];
+
+    codes.extend(tokenize(&vec![b'a'; 9000], view));
+    codes.extend(tokenize(b"b", view));
+    offsets.push(codes.len() as u64); // row 0 (after slicing off prefix)
+    offsets.push(codes.len() as u64); // row 1 (empty)
+    codes.extend(tokenize(b"ccc", view));
+    offsets.push(codes.len() as u64); // row 2 (no hits)
+    offsets.push(codes.len() as u64); // row 3 (empty)
+    codes.extend(tokenize(b"ab", view));
+    offsets.push(codes.len() as u64); // row 4 (accepted match)
+
+    // Probe 'a' so row 0 generates 9,000 hits across 3 blocks.
+    let scan = ContainsScan::new_sampled_with_case_folding(
+        b"ab",
+        CaseFolding::UnicodeSimple,
+        view,
+        &tokenize(b"b", view),
+    )
+    .unwrap();
+
+    let mut calls = Vec::new();
+    let mut out = vec![99usize]; // prepopulated output must be preserved
+    scan.scan_if(
+        &codes,
+        &offsets[1..],
+        |row| {
+            calls.push(row);
+            row == 4
+        },
+        &mut out,
+    );
+    assert_eq!(out, [99, 4]);
+    // Predicate consulted once for rejected multi-block row 0, skipped for
+    // empty/no-candidate rows 1..=3, and consulted once for row 4.
+    assert_eq!(calls, [0, 4]);
+}
+
+#[test]
+fn scan_if_predicate_invocation_counts_on_trivial_and_excluded_queries() {
+    use crate::search::CaseFolding;
+
+    let col = compress_rows(&[b"alpha", b"beta", b"gamma", b"alpha"]);
+    let view = col.view();
+
+    // Everything: consults predicate once per row in ascending order.
+    let everything =
+        ContainsScan::new_sampled_with_case_folding(b"", CaseFolding::Exact, view.dict, view.codes)
+            .unwrap();
+    let mut calls = Vec::new();
+    let mut out = Vec::new();
+    everything.scan_if(
+        view.codes,
+        view.row_offsets,
+        |r| {
+            calls.push(r);
+            r % 2 == 0
+        },
+        &mut out,
+    );
+    assert_eq!(calls, [0, 1, 2, 3]);
+    assert_eq!(out, [0, 2]);
+
+    // Nothing: never invokes predicate.
+    let nothing = ContainsScan::new_any_sampled(
+        std::iter::empty::<&[u8]>(),
+        CaseFolding::Exact,
+        view.dict,
+        view.codes,
+    )
+    .unwrap();
+    calls.clear();
+    out.clear();
+    nothing.scan_if(
+        view.codes,
+        view.row_offsets,
+        |r| {
+            calls.push(r);
+            true
+        },
+        &mut out,
+    );
+    assert!(calls.is_empty());
+    assert!(out.is_empty());
+
+    // All-excluded rows and rows without candidate hits.
+    let alpha = ContainsScan::new_sampled_with_case_folding(
+        b"alpha",
+        CaseFolding::Exact,
+        view.dict,
+        view.codes,
+    )
+    .unwrap();
+    calls.clear();
+    out.clear();
+    alpha.scan_if(
+        view.codes,
+        view.row_offsets,
+        |r| {
+            calls.push(r);
+            false
+        },
+        &mut out,
+    );
+    assert!(out.is_empty());
+    // Rows with no candidate hits (or at most candidate rows) are strictly
+    // ascending and deduplicated.
+    assert!(calls.windows(2).all(|w| w[0] < w[1]));
+
+    let missing = ContainsScan::new_sampled_with_case_folding(
+        b"zzzzz",
+        CaseFolding::Exact,
+        view.dict,
+        view.codes,
+    )
+    .unwrap();
+    calls.clear();
+    out.clear();
+    missing.scan_if(
+        view.codes,
+        view.row_offsets,
+        |r| {
+            calls.push(r);
+            true
+        },
+        &mut out,
+    );
+    assert!(calls.is_empty());
+    assert!(out.is_empty());
 }

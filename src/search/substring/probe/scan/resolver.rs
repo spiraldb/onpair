@@ -25,7 +25,9 @@ pub(super) struct Resolver<'a, O> {
     row: usize,
     /// Exclusive end of the current row, initialized from the first row boundary.
     row_end: usize,
-    /// End of the last appended row; hits before it are skipped.
+    /// The predicate accepted this row on an earlier hit.
+    included: bool,
+    /// End of the last appended or excluded row; hits before it are skipped.
     resolved_code: usize,
 }
 
@@ -41,14 +43,31 @@ impl<'a, O: Offset> Resolver<'a, O> {
             input,
             row: 0,
             row_end,
+            included: false,
             resolved_code: 0,
         }
     }
 
     /// Verifies the hits in `bits`, the mask of the block starting at `first_code`,
     /// and appends their rows. Blocks must arrive in increasing code order.
+    #[cfg(test)]
     #[inline]
     pub(super) fn rows(&mut self, bits: &Mask, first_code: usize, out: &mut Vec<usize>) {
+        self.rows_if(bits, first_code, |_| true, out);
+    }
+
+    /// Verifies the hits in `bits`, the mask of the block starting at `first_code`,
+    /// and appends their rows, skipping any row for which `include_row(row)`
+    /// returns `false` before running hit verification. Blocks must arrive in
+    /// increasing code order.
+    #[inline]
+    pub(super) fn rows_if(
+        &mut self,
+        bits: &Mask,
+        first_code: usize,
+        mut include_row: impl FnMut(usize) -> bool,
+        out: &mut Vec<usize>,
+    ) {
         let ScanInput {
             codes,
             row_offsets,
@@ -60,12 +79,19 @@ impl<'a, O: Offset> Resolver<'a, O> {
         while let Some(hit) = next_set(bits, at) {
             let code = first_code + hit;
             if code >= self.row_end {
+                self.included = false;
                 self.row = find_row(row_offsets, self.row + 1, code);
                 self.row_end = row_offsets[self.row + 1].to_usize();
                 if self.row_end > codes.len() {
                     panic_malformed(InvalidColumn::BadRowOffsets);
                 }
             }
+            if !self.included && !include_row(self.row) {
+                self.resolved_code = self.row_end;
+                at = self.row_end - first_code;
+                continue;
+            }
+            self.included = true;
             let row_start = row_offsets[self.row].to_usize();
             if verifier.check(dict, codes, row_start, self.row_end, code) {
                 out.push(self.row);
